@@ -150,6 +150,16 @@ def verify_password(password: str, encoded_hash: str | None) -> bool:
         return False
     parts = encoded_hash.split("$")
     if len(parts) != 6 or parts[0] != "scrypt":
+        # A non-empty credential that is not one of our scrypt hashes can NEVER
+        # match — the usual cause is a plaintext password written straight into the
+        # database by hand. That state was previously indistinguishable from a
+        # simple typo (both just returned False), so log it. Shape only: never the
+        # stored value, which may be a plaintext secret.
+        LOGGER.warning(
+            "auth.verify_password malformed-hash: stored credential is not a scrypt hash "
+            "(segments=%d). Re-set it through the admin set-password endpoint.",
+            len(parts),
+        )
         return False
     _, n_str, r_str, p_str, salt_b64, digest_b64 = parts
     try:
@@ -511,37 +521,61 @@ def _login_subject_with_password(
 ) -> dict[str, Any]:
     db = session_factory()
     try:
+        # Collect EVERY row this identifier could name, then test the password
+        # against each one. The previous shape raised 401 from inside the AppUser
+        # branch and so never reached the admin lookup: whenever an app_users row
+        # and an admin_users row shared a phone — nothing prevents that, the two
+        # tables carry independent unique constraints — the admin could never sign
+        # in with their own password, no matter how many times they retried.
+        # user-before-admin ordering is kept only so the common case is tried
+        # first; correctness no longer depends on it.
         if email:
             user_row = _lookup_user_by_email(db, email)
+            admin_row = _lookup_admin_by_email(db, email)
         else:
             user_row = _lookup_user_by_phone(db, phone)
+            admin_row = _lookup_admin_by_phone(db, phone)
+
+        candidates: list[tuple[AppUser | AdminUser, str]] = []
         if user_row is not None:
-            if not _is_row_active(user_row):
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="User account exists but is not active. Please contact support.",
-                )
-            if verify_password(password, user_row.password_hash):
-                _touch_last_login_if_due(db, user_row)
-                return _issue_subject_session(user_row, subject_type="user")
-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
-
-        admin_row = _lookup_admin_by_email(db, email) if email else _lookup_admin_by_phone(db, phone)
+            candidates.append((user_row, "user"))
         if admin_row is not None:
-            if not _is_row_active(admin_row):
+            candidates.append((admin_row, "admin"))
+
+        if len(candidates) > 1:
+            # Should be impossible now that account creation rejects a phone that
+            # already exists in the other table, but pre-existing rows can still
+            # collide — make it visible instead of silently picking one.
+            LOGGER.warning(
+                "auth.login ambiguous-identifier: app_users and admin_users both match phone=%s",
+                _mask_phone(phone or ""),
+            )
+
+        if not candidates:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Account not found. Please sign up first.",
+            )
+
+        for row, subject_type in candidates:
+            if not verify_password(password, row.password_hash):
+                continue
+            # The password is proven, so it is now safe to explain the account
+            # state. Checking this BEFORE the password (as before) told any
+            # anonymous caller whether a phone belonged to a suspended account.
+            if not _is_row_active(row):
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Admin account exists but is not active.",
+                    detail=(
+                        "Admin account exists but is not active."
+                        if subject_type == "admin"
+                        else "User account exists but is not active. Please contact support."
+                    ),
                 )
-            if verify_password(password, admin_row.password_hash):
-                _touch_last_login_if_due(db, admin_row)
-                return _issue_subject_session(admin_row, subject_type="admin")
-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
+            _touch_last_login_if_due(db, row)
+            return _issue_subject_session(row, subject_type=subject_type)
 
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Account not found. Please sign up first.",
-        )
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
     finally:
         db.close()
 
@@ -554,9 +588,33 @@ def register_auth_routes(
         client = request.client
         return client.host if client and client.host else "unknown"
 
+    def _guard_login_rate(request: Request, *, phone: str | None = None, email: str | None = None) -> None:
+        """Per-IP flood brake plus a per-identifier brake.
+
+        The IP window is shared by everyone behind the same egress address — a
+        load balancer, or Iraqi carrier CGNAT — so on its own it is a blunt
+        instrument that locks out real users long before it inconveniences an
+        attacker. The per-identifier window is the one that actually targets
+        credential stuffing, so it carries the tighter budget.
+        """
+        enforce_rate_limit(
+            f"login:ip:{_client_ip(request)}",
+            max_events=30,
+            window_seconds=300,
+            code="LOGIN_RATE_LIMIT",
+        )
+        identifier = normalize_phone(phone) if phone else str(email or "").strip().lower()
+        if identifier:
+            enforce_rate_limit(
+                f"login:id:{identifier}",
+                max_events=10,
+                window_seconds=900,
+                code="LOGIN_RATE_LIMIT",
+            )
+
     @app.post("/api/v1/auth/admin/login")
     def admin_login(payload: LoginPayload, request: Request, db: Session = Depends(get_db)) -> dict[str, Any]:
-        enforce_rate_limit(f"login:ip:{_client_ip(request)}", max_events=15, window_seconds=300)
+        _guard_login_rate(request, phone=payload.phone, email=payload.email)
         if payload.password is None:
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="password is required")
         if payload.email and not payload.phone:
@@ -574,7 +632,7 @@ def register_auth_routes(
         payload: LoginPayload,
         request: Request,
     ) -> dict[str, Any]:
-        enforce_rate_limit(f"login:ip:{_client_ip(request)}", max_events=15, window_seconds=300)
+        _guard_login_rate(request, phone=payload.phone, email=payload.email)
         session_factory = request.app.state.db_session_factory
         # Email is the alternative identifier (phone stays the default).
         if payload.email and not payload.phone:
@@ -677,7 +735,7 @@ def register_auth_routes(
         db: Session = Depends(get_db),
     ) -> dict[str, Any]:
         """Passwordless login for an existing account via a verified WhatsApp OTP."""
-        enforce_rate_limit(f"login:ip:{_client_ip(request)}", max_events=15, window_seconds=300)
+        _guard_login_rate(request, phone=payload.phone)
         normalized_phone = _normalize_and_validate_signup_phone(payload.phone)
         _log_phone_lookup("auth.user.otp-login", payload.phone, normalized_phone)
         if not validate_verification_token(payload.verification_token, normalized_phone):
@@ -713,7 +771,7 @@ def register_auth_routes(
 
         The OTP already proves phone ownership, so we auto-issue a session on
         success — the user lands signed in with their new password."""
-        enforce_rate_limit(f"login:ip:{_client_ip(request)}", max_events=15, window_seconds=300)
+        _guard_login_rate(request, phone=payload.phone)
         normalized_phone = _normalize_and_validate_signup_phone(payload.phone)
         _log_phone_lookup("auth.user.reset-password", payload.phone, normalized_phone)
         if not validate_verification_token(payload.verification_token, normalized_phone):

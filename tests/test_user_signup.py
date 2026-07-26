@@ -122,6 +122,119 @@ class PublicUserSignupTest(unittest.TestCase):
             self.assertEqual(row.status, "active")
             self.assertTrue(verify_password("StrongPass123", row.password_hash))
 
+    def test_login_falls_through_to_admin_row_sharing_the_same_phone(self) -> None:
+        """An app_users row must not shadow an admin_users row on password login.
+
+        app_users.phone and admin_users.phone carry INDEPENDENT unique constraints,
+        so the same number can legitimately exist in both tables. Login used to
+        raise 401 from inside the AppUser branch and never reach the admin lookup,
+        so the admin could never authenticate — the reported "I set a password and
+        still cannot log in". The app row here deliberately has a DIFFERENT
+        password (and the NULL-hash case is covered below) so the only way to a
+        200 is trying the second candidate.
+        """
+        shared_phone = "+9647700000042"
+        with self.session_factory() as session:
+            session.add(
+                AppUser(
+                    phone=shared_phone,
+                    name="Shadowing App User",
+                    status="active",
+                    password_hash=hash_password("AppUserPass123"),
+                )
+            )
+            session.add(
+                AdminUser(
+                    phone=shared_phone,
+                    name="Shadowed Admin",
+                    status="active",
+                    role="admin",
+                    password_hash=hash_password("AdminPass123"),
+                )
+            )
+            session.commit()
+
+        with TestClient(create_app()) as client:
+            admin_login = client.post(
+                "/api/v1/auth/user/login",
+                json={"phone": shared_phone, "password": "AdminPass123"},
+            )
+            self.assertEqual(admin_login.status_code, 200, admin_login.text)
+            self.assertEqual(admin_login.json().get("subjectType"), "admin")
+            self.assertIs(admin_login.json().get("isAdmin"), True)
+
+            # The app row still works with its own password...
+            user_login = client.post(
+                "/api/v1/auth/user/login",
+                json={"phone": shared_phone, "password": "AppUserPass123"},
+            )
+            self.assertEqual(user_login.status_code, 200, user_login.text)
+            self.assertEqual(user_login.json().get("subjectType"), "user")
+
+            # ...and a password matching NEITHER row is still rejected.
+            wrong = client.post(
+                "/api/v1/auth/user/login",
+                json={"phone": shared_phone, "password": "NeitherOfThem123"},
+            )
+            self.assertEqual(wrong.status_code, 401, wrong.text)
+
+    def test_login_reaches_admin_row_when_app_row_has_no_password(self) -> None:
+        """The WhatsApp-only signup case: password_hash IS NULL on the app row.
+
+        verify_password returns False for a NULL hash, which is indistinguishable
+        from a wrong password — so before the fix this 401'd even though the admin
+        row held a perfectly good password for that number.
+        """
+        shared_phone = "+9647700000043"
+        with self.session_factory() as session:
+            session.add(
+                AppUser(phone=shared_phone, name="Whatsapp Only", status="active", password_hash=None)
+            )
+            session.add(
+                AdminUser(
+                    phone=shared_phone,
+                    name="Real Admin",
+                    status="active",
+                    role="admin",
+                    password_hash=hash_password("AdminPass123"),
+                )
+            )
+            session.commit()
+
+        with TestClient(create_app()) as client:
+            response = client.post(
+                "/api/v1/auth/user/login",
+                json={"phone": shared_phone, "password": "AdminPass123"},
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json().get("subjectType"), "admin")
+
+    def test_login_with_wrong_password_does_not_reveal_suspended_account(self) -> None:
+        """Account state is only explained once the password is proven.
+
+        The status check used to run BEFORE the password check, so any anonymous
+        caller could tell a suspended account from a non-existent one.
+        """
+        with self.session_factory() as session:
+            row = session.scalar(select(AppUser).where(AppUser.phone == "+9647700000002"))
+            assert row is not None
+            row.status = "suspended"
+            session.commit()
+
+        with TestClient(create_app()) as client:
+            wrong = client.post(
+                "/api/v1/auth/user/login",
+                json={"phone": "+9647700000002", "password": "TotallyWrong123"},
+            )
+            self.assertEqual(wrong.status_code, 401, wrong.text)
+
+            # The real owner still gets the actionable message.
+            correct = client.post(
+                "/api/v1/auth/user/login",
+                json={"phone": "+9647700000002", "password": "StrongPass123"},
+            )
+            self.assertEqual(correct.status_code, 403, correct.text)
+
     def test_login_matches_user_stored_in_legacy_formatted_phone(self) -> None:
         with self.session_factory() as session:
             legacy_user = session.scalar(select(AppUser).where(AppUser.phone == "+9647700000002"))

@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field
 
 from config import get_settings
 from phone_utils import normalize_phone
-from rate_limit import enforce_rate_limit
+from rate_limit import check_rate_limit, enforce_rate_limit, record_rate_limit_event
 
 LOGGER = logging.getLogger("uvicorn.error")
 
@@ -206,8 +206,19 @@ async def _post_otp(recipient: str, code: str) -> dict[str, Any]:
         "Accept": "application/json",
         "Content-Type": "application/json",
     }
+    # TIMEOUT INVARIANT: the CLIENT must always be the more patient party. If the
+    # app gives up first, the caller's request is aborted while this coroutine is
+    # still waiting — and because the challenge is minted from the response (it is
+    # not persisted anywhere), it dies with the response. VerifyWay has usually
+    # already dispatched the WhatsApp message by then, so the user is left holding
+    # a valid code with no screen to type it into. That was the "OTP arrives but
+    # the window never changes" bug. Keep: frontend timeout > this budget + LB
+    # slack (see sendOtp in tulip-booking/src/services/auth.ts).
+    budget = max(1.0, float(settings.verifyway_timeout_seconds))
+    handshake = min(5.0, budget)
+    timeout = httpx.Timeout(connect=handshake, read=budget, write=handshake, pool=handshake)
     try:
-        async with httpx.AsyncClient(timeout=settings.verifyway_timeout_seconds) as client:
+        async with httpx.AsyncClient(timeout=timeout) as client:
             resp = await client.post(settings.verifyway_base_url, headers=headers, json=payload)
     except httpx.HTTPError as exc:
         LOGGER.error("VerifyWay OTP request failed to connect: %s", exc)
@@ -220,7 +231,11 @@ async def _post_otp(recipient: str, code: str) -> dict[str, Any]:
         body = resp.json()
     except Exception:
         body = {"raw_text": resp.text}
-    if resp.status_code >= 400:
+    # Only a 2xx is a send. The old check accepted anything below 400, so a 3xx
+    # counted as delivered — a real risk here because the configured base URL is
+    # POSTed verbatim (it ends in a slash) and a redirect would have been reported
+    # to the user as a sent code that never arrives.
+    if not 200 <= resp.status_code < 300:
         # Log status + body for operators; never log the code itself, and mask
         # the recipient phone (SEC-6: no full phone numbers in logs). The body
         # is scrubbed too — provider error payloads can echo the MSISDN.
@@ -234,6 +249,18 @@ async def _post_otp(recipient: str, code: str) -> dict[str, Any]:
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail={"provider": "verifyway", "error": "OTP delivery failed"},
         )
+    # A 2xx carrying an error body is ambiguous — we cannot know whether the
+    # message went out, so we still treat it as sent (failing would strand a user
+    # who did get the code) but leave a breadcrumb for operators.
+    if isinstance(body, dict):
+        status_field = str(body.get("status") or "").strip().lower()
+        if status_field in {"error", "failed", "failure"} or body.get("success") is False or body.get("error"):
+            LOGGER.warning(
+                "VerifyWay OTP send returned %s with an error body: recipient=%s body=%s",
+                resp.status_code,
+                _mask_phone(recipient),
+                _scrub_phone_digits(body),
+            )
     return body
 
 
@@ -291,14 +318,34 @@ def register_verifyway_routes(app: FastAPI) -> None:
         # Abuse brakes (process-local sliding windows, same trade-off as the
         # login limiter): hourly caps per IP and per phone, plus a 1-per-cooldown
         # window per phone standing in for a resend cooldown.
-        enforce_rate_limit(f"otp:send:ip:{_client_ip(request)}", max_events=10, window_seconds=3600)
-        enforce_rate_limit(f"otp:send:phone:{normalized}", max_events=5, window_seconds=3600)
+        #
+        # CHECK all three up front, then RECORD selectively. The delivery-scoped
+        # quotas — the per-phone hourly budget and the resend cooldown — are spent
+        # only once the provider has accepted the message. Previously every
+        # limiter that passed recorded an event even when a LATER one rejected the
+        # request, so a few blocked taps burned the caller's hourly budget and
+        # cooldown while delivering nothing: a transient hiccup became an
+        # hour-long lockout that followed the phone number to every device. The
+        # per-IP window stays record-on-every-attempt because it is a request
+        # flood brake, not a delivery brake.
+        ip_key = f"otp:send:ip:{_client_ip(request)}"
+        phone_key = f"otp:send:phone:{normalized}"
+        cooldown_key = f"otp:send:cooldown:{normalized}"
         cooldown = settings.verifyway_otp_resend_cooldown_seconds
+        # Headroom on the IP cap: even with proxy headers trusted, Iraqi carrier
+        # CGNAT puts many real users behind a single egress address.
+        check_rate_limit(ip_key, max_events=60, window_seconds=3600, code="OTP_SEND_LIMIT")
+        check_rate_limit(phone_key, max_events=5, window_seconds=3600, code="OTP_SEND_LIMIT")
         if cooldown > 0:
-            enforce_rate_limit(f"otp:send:cooldown:{normalized}", max_events=1, window_seconds=cooldown)
+            check_rate_limit(cooldown_key, max_events=1, window_seconds=cooldown, code="OTP_RESEND_COOLDOWN")
+        record_rate_limit_event(ip_key, 3600)
 
         code = _generate_code(settings.verifyway_otp_length)
         await _post_otp(_to_recipient(normalized), code)
+
+        record_rate_limit_event(phone_key, 3600)
+        if cooldown > 0:
+            record_rate_limit_event(cooldown_key, cooldown)
 
         return {
             "ok": True,
@@ -315,11 +362,17 @@ def register_verifyway_routes(app: FastAPI) -> None:
 
         # Brute-force brakes: the per-phone window doubles as the attempt cap
         # (max_attempts tries per code lifetime).
-        enforce_rate_limit(f"otp:verify:ip:{_client_ip(request)}", max_events=30, window_seconds=3600)
+        enforce_rate_limit(
+            f"otp:verify:ip:{_client_ip(request)}",
+            max_events=120,
+            window_seconds=3600,
+            code="OTP_VERIFY_LIMIT",
+        )
         enforce_rate_limit(
             f"otp:verify:phone:{normalized}",
             max_events=settings.verifyway_otp_max_attempts,
             window_seconds=settings.verifyway_otp_ttl_seconds,
+            code="OTP_VERIFY_LIMIT",
         )
 
         if not _check_challenge(payload.challenge, normalized, payload.code.strip()):

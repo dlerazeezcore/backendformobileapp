@@ -661,5 +661,171 @@ class AdminAuthorizationTest(unittest.TestCase):
             self.assertEqual(response.status_code, 403)
 
 
+class AdminSetUserPasswordTest(AdminAuthorizationTest):
+    """POST /api/v1/admin/users/{id}/password — set OR reset an app user's password.
+
+    Reuses AdminAuthorizationTest's fixtures. The two AppUser rows there have NO
+    password_hash, which is exactly the WhatsApp/OTP-only signup case this endpoint
+    has to support: before it existed there was no supported way to give such an
+    account a password at all.
+    """
+
+    USER_ID = "22222222-2222-2222-2222-222222222222"
+    USER_PHONE = "+9647700000002"
+    PATH = f"/api/v1/admin/users/{USER_ID}/password"
+
+    def _bearer(self, subject_id: str, phone: str, subject_type: str = "admin") -> str:
+        """Raw token string. NOTE: deliberately not named ``_token`` — the parent
+        class already defines that and returns a full headers dict."""
+        return create_access_token(
+            subject_id=subject_id,
+            phone=phone,
+            subject_type=subject_type,
+            secret_key="test-auth-secret",
+            ttl_seconds=3600,
+        )
+
+    def _admin_headers(self) -> dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self._bearer('11111111-1111-1111-1111-111111111111', '+9647700000001')}"
+        }
+
+    # -- the feature itself ------------------------------------------------
+    def test_admin_sets_first_password_and_user_can_then_log_in(self) -> None:
+        """The end-to-end proof: NULL password_hash -> usable password login."""
+        with TestClient(create_app()) as client:
+            before = client.post(
+                "/api/v1/auth/user/login",
+                json={"phone": self.USER_PHONE, "password": "BrandNewPass123"},
+            )
+            self.assertEqual(before.status_code, 401, before.text)
+
+            response = client.post(
+                self.PATH, json={"password": "BrandNewPass123"}, headers=self._admin_headers()
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+            body = response.json()
+            self.assertIs(body["passwordSet"], True)
+            self.assertIs(body["replacedExisting"], False)
+            self.assertIs(body["user"]["hasPassword"], True)
+            # The hash must never leave the server, under any key spelling.
+            self.assertNotIn("password_hash", response.text)
+            self.assertNotIn("passwordHash", response.text)
+            self.assertNotIn("BrandNewPass123", response.text)
+
+            after = client.post(
+                "/api/v1/auth/user/login",
+                json={"phone": self.USER_PHONE, "password": "BrandNewPass123"},
+            )
+            self.assertEqual(after.status_code, 200, after.text)
+            self.assertEqual(after.json().get("subjectType"), "user")
+
+    def test_reset_replaces_an_existing_password(self) -> None:
+        with TestClient(create_app()) as client:
+            first = client.post(
+                self.PATH, json={"password": "FirstPass123"}, headers=self._admin_headers()
+            )
+            self.assertEqual(first.status_code, 200, first.text)
+
+            second = client.post(
+                self.PATH, json={"password": "SecondPass123"}, headers=self._admin_headers()
+            )
+            self.assertEqual(second.status_code, 200, second.text)
+            self.assertIs(second.json()["replacedExisting"], True)
+
+            stale = client.post(
+                "/api/v1/auth/user/login",
+                json={"phone": self.USER_PHONE, "password": "FirstPass123"},
+            )
+            self.assertEqual(stale.status_code, 401, stale.text)
+            fresh = client.post(
+                "/api/v1/auth/user/login",
+                json={"phone": self.USER_PHONE, "password": "SecondPass123"},
+            )
+            self.assertEqual(fresh.status_code, 200, fresh.text)
+
+    def test_list_users_exposes_has_password_without_the_hash(self) -> None:
+        with TestClient(create_app()) as client:
+            listing = client.get("/api/v1/admin/users", headers=self._admin_headers())
+            self.assertEqual(listing.status_code, 200, listing.text)
+            rows = {row["id"]: row for row in listing.json()["users"]}
+            self.assertIs(rows[self.USER_ID]["hasPassword"], False)
+            self.assertNotIn("password_hash", listing.text)
+
+            client.post(self.PATH, json={"password": "BrandNewPass123"}, headers=self._admin_headers())
+
+            after = client.get("/api/v1/admin/users", headers=self._admin_headers())
+            rows_after = {row["id"]: row for row in after.json()["users"]}
+            self.assertIs(rows_after[self.USER_ID]["hasPassword"], True)
+
+    def test_blocked_user_can_still_have_a_password_set(self) -> None:
+        """Blocking is reversible and login is refused by _is_row_active anyway."""
+        with TestClient(create_app()) as client:
+            blocked = client.patch(
+                f"/api/v1/admin/users/{self.USER_ID}",
+                json={"blocked": True},
+                headers=self._admin_headers(),
+            )
+            self.assertEqual(blocked.status_code, 200, blocked.text)
+            response = client.post(
+                self.PATH, json={"password": "BrandNewPass123"}, headers=self._admin_headers()
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+
+    # -- authorization ----------------------------------------------------
+    def test_requires_a_token(self) -> None:
+        with TestClient(create_app()) as client:
+            response = client.post(self.PATH, json={"password": "BrandNewPass123"})
+            self.assertEqual(response.status_code, 401, response.text)
+
+    def test_admin_without_can_manage_users_is_forbidden(self) -> None:
+        headers = {
+            "Authorization": f"Bearer {self._bearer('44444444-4444-4444-4444-444444444444', '+9647700000044')}"
+        }
+        with TestClient(create_app()) as client:
+            response = client.post(self.PATH, json={"password": "BrandNewPass123"}, headers=headers)
+            self.assertEqual(response.status_code, 403, response.text)
+
+    def test_app_user_token_is_forbidden(self) -> None:
+        headers = {"Authorization": f"Bearer {self._bearer(self.USER_ID, self.USER_PHONE, 'user')}"}
+        with TestClient(create_app()) as client:
+            response = client.post(self.PATH, json={"password": "BrandNewPass123"}, headers=headers)
+            self.assertEqual(response.status_code, 403, response.text)
+
+    def test_owner_without_granular_flags_is_allowed(self) -> None:
+        headers = {
+            "Authorization": f"Bearer {self._bearer('55555555-5555-5555-5555-555555555555', '+9647700000055')}"
+        }
+        with TestClient(create_app()) as client:
+            response = client.post(self.PATH, json={"password": "BrandNewPass123"}, headers=headers)
+            self.assertEqual(response.status_code, 200, response.text)
+
+    # -- validation -------------------------------------------------------
+    def test_unknown_user_returns_404(self) -> None:
+        with TestClient(create_app()) as client:
+            response = client.post(
+                "/api/v1/admin/users/99999999-9999-9999-9999-999999999999/password",
+                json={"password": "BrandNewPass123"},
+                headers=self._admin_headers(),
+            )
+            self.assertEqual(response.status_code, 404, response.text)
+
+    def test_short_password_returns_422(self) -> None:
+        with TestClient(create_app()) as client:
+            response = client.post(self.PATH, json={"password": "short"}, headers=self._admin_headers())
+            self.assertEqual(response.status_code, 422, response.text)
+
+    def test_deleted_user_returns_409(self) -> None:
+        with TestClient(create_app()) as client:
+            deleted = client.delete(
+                f"/api/v1/admin/users/{self.USER_ID}", headers=self._admin_headers()
+            )
+            self.assertEqual(deleted.status_code, 200, deleted.text)
+            response = client.post(
+                self.PATH, json={"password": "BrandNewPass123"}, headers=self._admin_headers()
+            )
+            self.assertEqual(response.status_code, 409, response.text)
+
+
 if __name__ == "__main__":
     unittest.main()

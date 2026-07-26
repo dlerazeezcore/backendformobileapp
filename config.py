@@ -115,7 +115,12 @@ class Settings(BaseSettings):
     verifyway_api_key: str | None = Field(default=None, alias="VERIFYWAY_API_KEY")
     verifyway_base_url: str = Field(default=DEFAULT_VERIFYWAY_BASE_URL, alias="VERIFYWAY_BASE_URL")
     verifyway_channel: str = Field(default="whatsapp", alias="VERIFYWAY_CHANNEL")
-    verifyway_timeout_seconds: float = Field(default=30.0, alias="VERIFYWAY_TIMEOUT_SECONDS")
+    # Upstream budget for a single OTP dispatch. MUST stay below the frontend's
+    # request timeout (see sendOtp in tulip-booking/src/services/auth.ts): if the
+    # client gives up first, the challenge minted from this response is lost and a
+    # code that VerifyWay already delivered becomes unusable. A WhatsApp send that
+    # has not answered in 10s is useless inside a signup flow anyway.
+    verifyway_timeout_seconds: float = Field(default=10.0, alias="VERIFYWAY_TIMEOUT_SECONDS")
     verifyway_otp_length: int = Field(default=4, ge=4, le=8, alias="VERIFYWAY_OTP_LENGTH")
     verifyway_otp_ttl_seconds: int = Field(default=300, ge=60, alias="VERIFYWAY_OTP_TTL_SECONDS")
     verifyway_otp_resend_cooldown_seconds: int = Field(

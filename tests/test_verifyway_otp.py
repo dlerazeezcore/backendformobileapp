@@ -5,8 +5,10 @@ import tempfile
 import unittest
 from unittest.mock import AsyncMock, patch
 
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
+import rate_limit
 import verifyway
 from app import create_app
 from config import get_settings
@@ -134,6 +136,95 @@ class VerifyWayOtpTest(unittest.TestCase):
         self.assertTrue(body["ok"])
         self.assertTrue(body["api_key_configured"])
         self.assertTrue(body["stateless"])
+
+
+class OtpSendQuotaAccountingTest(unittest.TestCase):
+    """The resend cooldown and the hourly per-phone budget must only be spent on a
+    send that actually reached the provider.
+
+    Regression: /otp/send used to record every limiter that passed before calling
+    VerifyWay, so a failed send still burned the caller's 60s cooldown and one of
+    their 5 hourly attempts. A transient provider hiccup therefore locked the user
+    out for a full cooldown with no message delivered — and because the key is the
+    phone number, switching devices did not help.
+
+    These tests need the real limiter, which no-ops under pytest by default
+    (rate_limit._test_bypass_active), so they opt out via RATE_LIMIT_BYPASS_IN_TESTS.
+    """
+
+    PHONE = "07507343999"
+
+    def setUp(self) -> None:
+        temp_db = tempfile.NamedTemporaryFile(prefix="verifyway_quota_", suffix=".db", delete=False)
+        temp_db.close()
+        self.db_path = temp_db.name
+        os.environ["ESIM_ACCESS_ACCESS_CODE"] = "test-code"
+        os.environ["ESIM_ACCESS_SECRET_KEY"] = "test-secret"
+        os.environ["DATABASE_URL"] = f"sqlite:///{self.db_path}"
+        os.environ["AUTH_SECRET_KEY"] = "test-auth-secret"
+        os.environ["VERIFYWAY_API_KEY"] = "test-verifyway-key"
+        os.environ["VERIFYWAY_OTP_RESEND_COOLDOWN_SECONDS"] = "60"
+        os.environ["RATE_LIMIT_BYPASS_IN_TESTS"] = "false"
+        get_settings.cache_clear()
+        rate_limit.reset()
+
+    def tearDown(self) -> None:
+        rate_limit.reset()
+        for key in ("VERIFYWAY_API_KEY", "VERIFYWAY_OTP_RESEND_COOLDOWN_SECONDS", "RATE_LIMIT_BYPASS_IN_TESTS"):
+            os.environ.pop(key, None)
+        if os.path.exists(self.db_path):
+            os.remove(self.db_path)
+        get_settings.cache_clear()
+
+    def _send(self, client: TestClient, mock):
+        with patch.object(verifyway, "_post_otp", new=mock):
+            return client.post("/api/v1/otp/send", json={"phone": self.PHONE})
+
+    def test_failed_send_does_not_burn_the_resend_cooldown(self) -> None:
+        failing = AsyncMock(
+            side_effect=HTTPException(
+                status_code=502, detail={"provider": "verifyway", "error": "OTP delivery failed"}
+            )
+        )
+        succeeding = AsyncMock(return_value={"status": "success"})
+        with TestClient(create_app()) as client:
+            first = self._send(client, failing)
+            self.assertEqual(first.status_code, 502, first.text)
+            # Immediately retryable: nothing was delivered, so nothing was spent.
+            second = self._send(client, succeeding)
+            self.assertEqual(second.status_code, 200, second.text)
+            self.assertTrue(second.json()["challenge"])
+
+    def test_successful_send_does_arm_the_resend_cooldown(self) -> None:
+        succeeding = AsyncMock(return_value={"status": "success"})
+        with TestClient(create_app()) as client:
+            self.assertEqual(self._send(client, succeeding).status_code, 200)
+            blocked = self._send(client, succeeding)
+            self.assertEqual(blocked.status_code, 429, blocked.text)
+            # The countdown must be machine-readable so the client can render it
+            # instead of showing a dead "Resend" button.
+            body = blocked.json()
+            self.assertEqual(body["errorCode"], "OTP_RESEND_COOLDOWN")
+            self.assertGreater(body["detail"]["retryAfterSeconds"], 0)
+            self.assertIn("Retry-After", blocked.headers)
+
+    def test_failed_send_does_not_burn_the_hourly_phone_budget(self) -> None:
+        """5 failures in a row must still leave all 5 hourly attempts available."""
+        failing = AsyncMock(
+            side_effect=HTTPException(
+                status_code=502, detail={"provider": "verifyway", "error": "OTP delivery failed"}
+            )
+        )
+        succeeding = AsyncMock(return_value={"status": "success"})
+        os.environ["VERIFYWAY_OTP_RESEND_COOLDOWN_SECONDS"] = "0"  # isolate the hourly budget
+        get_settings.cache_clear()
+        with TestClient(create_app()) as client:
+            for _ in range(5):
+                self.assertEqual(self._send(client, failing).status_code, 502)
+            for attempt in range(5):
+                self.assertEqual(self._send(client, succeeding).status_code, 200, f"attempt {attempt}")
+            exhausted = self._send(client, succeeding)
+            self.assertEqual(exhausted.status_code, 429, exhausted.text)
 
 
 if __name__ == "__main__":

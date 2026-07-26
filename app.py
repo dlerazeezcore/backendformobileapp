@@ -314,6 +314,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_credentials=cors_allow_credentials,
         allow_methods=CORS_ALLOWED_METHODS,
         allow_headers=CORS_ALLOWED_HEADERS,
+        # Browsers hide every response header from JS unless it is exposed. The web
+        # app needs Retry-After to render a resend countdown after a 429 instead of
+        # a dead button. (JSON clients can also read retryAfterSeconds from the
+        # error body — see rate_limit._raise_rate_limited.)
+        expose_headers=["Retry-After"],
         max_age=86400,
     )
 

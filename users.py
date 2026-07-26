@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from datetime import datetime
 from typing import Any, Callable
 
@@ -12,7 +13,10 @@ from sqlalchemy.orm import Session
 
 from auth import get_token_claims, hash_password, require_active_subject
 from phone_utils import phone_lookup_candidates
+from rate_limit import enforce_rate_limit
 from supabase_store import AdminUser, AppUser, AppUserTraveler, SupabaseStore, utcnow
+
+LOGGER = logging.getLogger("uvicorn.error")
 
 # Persist only known account states. Free-text values silently break
 # downstream logic (e.g. _is_row_active only treats "active" as live).
@@ -30,7 +34,9 @@ class UserPayload(BaseModel):
     phone: str
     name: str
     email: str | None = None
-    password: str | None = Field(default=None, min_length=8)
+    # max_length bounds the scrypt input so an oversized payload cannot be used to
+    # burn CPU on password hashing (same bound as auth.SignupPayload).
+    password: str | None = Field(default=None, min_length=8, max_length=128)
     status: str = "active"
     is_loyalty: bool = Field(default=False, alias="isLoyalty")
     notes: str | None = None
@@ -56,6 +62,17 @@ class AdminUserUpdatePayload(BaseModel):
         return None if v is None else _check_account_status(v)
 
     model_config = {"populate_by_name": True}
+
+
+class AdminSetPasswordPayload(BaseModel):
+    """Admin-initiated password set/reset for an app user.
+
+    Bounds match every other password entry point (auth.SignupPayload,
+    auth.ResetPasswordPayload): min 8 so it is consistent with what the app asks
+    users for, max 128 so an oversized body cannot burn CPU inside hash_password.
+    """
+
+    password: str = Field(min_length=8, max_length=128)
 
 
 class TravelerPayload(BaseModel):
@@ -195,6 +212,19 @@ def register_user_routes(app: FastAPI, get_db: Callable[..., Any]) -> None:
         # non-admin self-profile branch (name/email/password, phone-ownership
         # checked) moved to PATCH /auth/me in auth.py, which owns all
         # self-service profile updates; self-delete is DELETE /auth/me.
+        # Refuse a phone that already belongs to an admin_users row. The two tables
+        # carry independent unique constraints, so a collision is possible — and it
+        # makes password login ambiguous (auth._login_subject_with_password now has
+        # to try both rows to work at all). Signup already refuses this; this is the
+        # matching guard on the admin-created path.
+        conflicting_admin = db.scalar(
+            select(AdminUser).where(AdminUser.phone.in_(phone_lookup_candidates(payload.phone)))
+        )
+        if conflicting_admin is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This phone is already used by an admin account.",
+            )
         data = payload.model_dump(by_alias=False)
         password = data.pop("password", None)
         if password is not None:
@@ -245,24 +275,27 @@ def register_user_routes(app: FastAPI, get_db: Callable[..., Any]) -> None:
             ).all()
             rows = []
             for user_row in rows_orm:
-                rows.append(
-                    {
-                        column.name: getattr(user_row, column.name)
-                        for column in user_row.__table__.columns
-                        if column.name != "password_hash"
-                    }
-                )
+                row_dict = {
+                    column.name: getattr(user_row, column.name)
+                    for column in user_row.__table__.columns
+                    if column.name != "password_hash"
+                }
+                # Derived boolean, never the hash itself. Without it a WhatsApp-only
+                # signup is indistinguishable from an account that has a password,
+                # so the admin UI could not label the action "Set" vs "Reset".
+                row_dict["hasPassword"] = bool(user_row.password_hash)
+                rows.append(row_dict)
         else:
             own_row = db.scalar(select(AppUser).where(AppUser.id == actor.id))
             filtered: list[dict[str, Any]] = []
             if own_row is not None:
-                filtered.append(
-                    {
-                        column.name: getattr(own_row, column.name)
-                        for column in own_row.__table__.columns
-                        if column.name != "password_hash"
-                    }
-                )
+                own_dict = {
+                    column.name: getattr(own_row, column.name)
+                    for column in own_row.__table__.columns
+                    if column.name != "password_hash"
+                }
+                own_dict["hasPassword"] = bool(own_row.password_hash)
+                filtered.append(own_dict)
             # BE-9: a non-admin only ever sees their own single row, so `offset`
             # would just drop it (and zero the count) for any offset >= 1. Ignore
             # offset in the self-scoped branch and always return the row.
@@ -325,6 +358,81 @@ def register_user_routes(app: FastAPI, get_db: Callable[..., Any]) -> None:
                 "isLoyalty": bool(row.is_loyalty),
                 "isBlocked": row.status == "blocked" or row.blocked_at is not None,
             }
+        }
+
+    @app.post("/api/v1/admin/users/{user_id}/password")
+    def admin_set_user_password(
+        user_id: str,
+        payload: AdminSetPasswordPayload,
+        db: Session = Depends(get_db),
+        actor: AdminUser = Depends(_require_permission("can_manage_users")),
+    ) -> dict[str, Any]:
+        """Set OR reset an app user's password.
+
+        Works whether or not the user already had one: a WhatsApp/OTP-only signup
+        has ``password_hash`` NULL, and assigning a hash is all that password login
+        needs (auth._login_subject_with_password calls verify_password against this
+        column and nothing else).
+
+        This is a DEDICATED route rather than a field on PATCH /admin/users/{id}
+        on purpose. The only pre-existing admin write that could set a password was
+        POST /admin/users -> SupabaseStore.ensure_user, a full-row upsert that also
+        resets email / is_loyalty / notes / blocked_at / deleted_at / last_login_at
+        to their defaults — so using it to change a password quietly wiped
+        unrelated account state.
+
+        NOTE: sessions are stateless bearer tokens with no revocation list, so
+        changing the password does NOT sign the user out of existing sessions. To
+        cut off access, also block the account (PATCH /admin/users/{id}).
+        """
+        # Per-ADMIN key, not per-IP: behind the load balancer every IP-scoped
+        # bucket is shared by the whole company, so an IP limit here would let one
+        # admin lock out the rest. Mirrors push_notification.py's send limiter.
+        enforce_rate_limit(
+            f"admin_pwd_set:admin:{actor.id}",
+            max_events=20,
+            window_seconds=3600,
+            code="ADMIN_PASSWORD_SET_LIMIT",
+        )
+        row = db.scalar(select(AppUser).where(AppUser.id == user_id))
+        if row is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+        if row.deleted_at is not None or row.status == "deleted":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Cannot set a password on a deleted account.",
+            )
+        # A BLOCKED user is deliberately allowed: blocking is reversible and
+        # _is_row_active still refuses the login, so there is nothing to gain by
+        # forcing the admin to unblock first.
+        had_password = bool(row.password_hash)
+        row.password_hash = hash_password(payload.password)
+        row.updated_at = utcnow()
+        db.commit()
+        db.refresh(row)
+        # Audit breadcrumb. There is no generic admin audit table in this schema
+        # (esim_lifecycle_events is eSIM-scoped and every FK would be NULL), so a
+        # structured log line is the trail. Never log the password or the hash.
+        LOGGER.info(
+            "admin.users.password_set actor=%s user=%s replaced_existing=%s",
+            actor.id,
+            row.id,
+            had_password,
+        )
+        return {
+            "user": {
+                "id": row.id,
+                "userId": row.id,
+                "name": row.name,
+                "phone": row.phone,
+                "email": row.email,
+                "status": row.status,
+                "isLoyalty": bool(row.is_loyalty),
+                "isBlocked": row.status == "blocked" or row.blocked_at is not None,
+                "hasPassword": True,
+            },
+            "passwordSet": True,
+            "replacedExisting": had_password,
         }
 
     @app.delete("/api/v1/admin/users/{user_id}")

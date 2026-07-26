@@ -63,37 +63,97 @@ def _sweep_stale_buckets_locked(now: float) -> None:
         del _EVENTS[key]
 
 
-def enforce_rate_limit(key: str, max_events: int, window_seconds: int) -> None:
+def _inactive(max_events: int, window_seconds: int) -> bool:
+    """True when the limiter must not do anything at all for this call."""
+    if _test_bypass_active():
+        return True
+    if not _enabled():
+        return True
+    return max_events <= 0 or window_seconds <= 0
+
+
+def _prune_locked(key: str, window_seconds: int, now: float) -> deque[float]:
+    """Drop events that have aged out of ``key``'s window. Caller holds _LOCK."""
+    bucket = _EVENTS[key]
+    cutoff = now - window_seconds
+    while bucket and bucket[0] <= cutoff:
+        bucket.popleft()
+    return bucket
+
+
+def _raise_rate_limited(bucket: deque[float], window_seconds: int, now: float, code: str | None) -> None:
+    """Raise the 429. The detail is a DICT so clients can drive a countdown:
+    app.py's ``_error_envelope`` lifts ``code`` into the response's ``errorCode``
+    and passes the dict through as ``detail``, so the frontend can read
+    ``retryAfterSeconds`` without parsing a human-readable string. The
+    ``Retry-After`` header is kept for non-JS consumers (CORS exposes it)."""
+    retry_after = max(1, int(bucket[0] + window_seconds - now) + 1)
+    raise HTTPException(
+        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        detail={
+            "code": code or "RATE_LIMITED",
+            "message": "Too many requests. Please try again later.",
+            "retryAfterSeconds": retry_after,
+        },
+        headers={"Retry-After": str(retry_after)},
+    )
+
+
+def _record_locked(bucket: deque[float], now: float) -> None:
+    """Append one event and run the opportunistic sweep. Caller holds _LOCK."""
+    global _calls_since_sweep
+    bucket.append(now)
+    _calls_since_sweep += 1
+    if _calls_since_sweep >= _SWEEP_EVERY_CALLS:
+        _calls_since_sweep = 0
+        _sweep_stale_buckets_locked(now)
+
+
+def check_rate_limit(key: str, max_events: int, window_seconds: int, *, code: str | None = None) -> None:
+    """Raise 429 when ``key``'s window is already full, WITHOUT recording an event.
+
+    Pair with ``record_rate_limit_event`` when the quota should only be spent on
+    work that actually happened. The OTP send path needs this: it used to record
+    every limiter that passed even when a later one rejected, so blocked taps
+    burned the caller's hourly budget and resend cooldown while delivering
+    nothing (a transient failure turned into an hour-long lockout).
+    """
+    if _inactive(max_events, window_seconds):
+        return
+    now = time.monotonic()
+    with _LOCK:
+        bucket = _prune_locked(key, window_seconds, now)
+        if len(bucket) >= max_events:
+            _raise_rate_limited(bucket, window_seconds, now, code)
+
+
+def record_rate_limit_event(key: str, window_seconds: int) -> None:
+    """Spend one event against ``key``. Never raises — call it once the guarded
+    side effect has succeeded (see ``check_rate_limit``)."""
+    if _inactive(1, window_seconds):
+        return
+    now = time.monotonic()
+    with _LOCK:
+        bucket = _prune_locked(key, window_seconds, now)
+        _record_locked(bucket, now)
+
+
+def enforce_rate_limit(key: str, max_events: int, window_seconds: int, *, code: str | None = None) -> None:
     """Record one event for ``key`` and raise HTTP 429 when the sliding window
     has more than ``max_events`` events within ``window_seconds``.
+
+    check-and-record in a single lock acquisition (splitting it would let two
+    threads both pass the check). This is the right default for pure request
+    floods; use the check/record pair when the quota should follow a side effect.
 
     No-op under the pytest test-bypass flag (so the existing suite stays green)
     and when the RATE_LIMIT_ENABLED flag is disabled.
     """
-    global _calls_since_sweep
-    if _test_bypass_active():
+    if _inactive(max_events, window_seconds):
         return
-    if not _enabled():
-        return
-    if max_events <= 0 or window_seconds <= 0:
-        return
-
     now = time.monotonic()
-    cutoff = now - window_seconds
     with _LOCK:
-        bucket = _EVENTS[key]
-        while bucket and bucket[0] <= cutoff:
-            bucket.popleft()
+        bucket = _prune_locked(key, window_seconds, now)
         if len(bucket) >= max_events:
-            retry_after = max(1, int(bucket[0] + window_seconds - now) + 1)
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="Too many requests. Please try again later.",
-                headers={"Retry-After": str(retry_after)},
-            )
-        bucket.append(now)
-
-        _calls_since_sweep += 1
-        if _calls_since_sweep >= _SWEEP_EVERY_CALLS:
-            _calls_since_sweep = 0
-            _sweep_stale_buckets_locked(now)
+            _raise_rate_limited(bucket, window_seconds, now, code)
+        _record_locked(bucket, now)
