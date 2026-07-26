@@ -14,7 +14,12 @@ from supabase_store import AdminUser, AppUser, Base, normalize_database_url
 from app import create_app
 
 
-class AdminAuthorizationTest(unittest.TestCase):
+class _AdminAuthzFixture(unittest.TestCase):
+    """Shared seed data only — no tests of its own.
+
+    Extracted so sibling suites can reuse the fixtures without SUBCLASSING a class
+    that owns test methods (which would silently re-run the entire parent suite)."""
+
     def setUp(self) -> None:
         temp_db = tempfile.NamedTemporaryFile(prefix="admin_authz_", suffix=".db", delete=False)
         temp_db.close()
@@ -104,6 +109,8 @@ class AdminAuthorizationTest(unittest.TestCase):
             os.remove(self.db_path)
         get_settings.cache_clear()
 
+
+class AdminAuthorizationTest(_AdminAuthzFixture):
     def test_admin_route_requires_token(self) -> None:
         with TestClient(create_app()) as client:
             response = client.get("/api/v1/admin/users")
@@ -661,10 +668,10 @@ class AdminAuthorizationTest(unittest.TestCase):
             self.assertEqual(response.status_code, 403)
 
 
-class AdminSetUserPasswordTest(AdminAuthorizationTest):
+class AdminSetUserPasswordTest(_AdminAuthzFixture):
     """POST /api/v1/admin/users/{id}/password — set OR reset an app user's password.
 
-    Reuses AdminAuthorizationTest's fixtures. The two AppUser rows there have NO
+    Reuses the shared fixtures. The two AppUser rows there have NO
     password_hash, which is exactly the WhatsApp/OTP-only signup case this endpoint
     has to support: before it existed there was no supported way to give such an
     account a password at all.
@@ -825,6 +832,76 @@ class AdminSetUserPasswordTest(AdminAuthorizationTest):
                 self.PATH, json={"password": "BrandNewPass123"}, headers=self._admin_headers()
             )
             self.assertEqual(response.status_code, 409, response.text)
+
+
+class PhoneCollisionGuardTest(_AdminAuthzFixture):
+    """A phone must never exist in BOTH app_users and admin_users.
+
+    The two tables carry independent unique constraints, so nothing at the schema
+    level prevents it — and a collision makes every phone-keyed auth path ambiguous:
+    password login has to try both rows, and OTP login / password reset have to pick
+    one by policy. Signup has always refused it; these are the two admin-created
+    paths that did not.
+    """
+
+    OWNER = ("55555555-5555-5555-5555-555555555555", "+9647700000055")
+    EXISTING_APP_USER_PHONE = "+9647700000002"
+    EXISTING_ADMIN_PHONE = "+9647700000001"
+
+    def _owner_headers(self) -> dict[str, str]:
+        token = create_access_token(
+            subject_id=self.OWNER[0],
+            phone=self.OWNER[1],
+            subject_type="admin",
+            secret_key="test-auth-secret",
+            ttl_seconds=3600,
+        )
+        return {"Authorization": f"Bearer {token}"}
+
+    def test_creating_an_admin_on_an_app_user_phone_is_rejected(self) -> None:
+        with TestClient(create_app()) as client:
+            response = client.post(
+                "/api/v1/admin/admin-users",
+                json={
+                    "phone": self.EXISTING_APP_USER_PHONE,
+                    "name": "Sneaky Admin",
+                    "role": "admin",
+                    "password": "StrongPass123",
+                },
+                headers=self._owner_headers(),
+            )
+            self.assertEqual(response.status_code, 409, response.text)
+            self.assertIn("app user", response.text.lower())
+
+    def test_creating_an_app_user_on_an_admin_phone_is_rejected(self) -> None:
+        with TestClient(create_app()) as client:
+            response = client.post(
+                "/api/v1/admin/users",
+                json={
+                    "phone": self.EXISTING_ADMIN_PHONE,
+                    "name": "Sneaky User",
+                    "password": "StrongPass123",
+                },
+                headers=self._owner_headers(),
+            )
+            self.assertEqual(response.status_code, 409, response.text)
+            self.assertIn("admin", response.text.lower())
+
+    def test_a_fresh_phone_is_still_accepted_on_both_paths(self) -> None:
+        """The guards must not block ordinary creation."""
+        with TestClient(create_app()) as client:
+            admin = client.post(
+                "/api/v1/admin/admin-users",
+                json={"phone": "+9647700000077", "name": "New Admin", "role": "admin", "password": "StrongPass123"},
+                headers=self._owner_headers(),
+            )
+            self.assertEqual(admin.status_code, 200, admin.text)
+            user = client.post(
+                "/api/v1/admin/users",
+                json={"phone": "+9647700000088", "name": "New User", "password": "StrongPass123"},
+                headers=self._owner_headers(),
+            )
+            self.assertEqual(user.status_code, 200, user.text)
 
 
 if __name__ == "__main__":

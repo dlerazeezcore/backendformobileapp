@@ -497,16 +497,33 @@ def _touch_last_login_if_due(db: Session, row: AppUser | AdminUser) -> None:
 
 
 def _lookup_subject_by_phone(db: Session, phone: str) -> tuple[AppUser | AdminUser | None, str]:
-    """Find an account by phone, preferring an AppUser then an AdminUser.
+    """Find an account by phone. Returns (row, subject_type); (None, "") if none match.
 
-    This mirrors the dual lookup password login uses (`_login_subject_with_password`)
-    so OTP login and password reset work for admin accounts too — admins
-    authenticate through the same `/auth/user/*` endpoints. Returns (row, subject_type);
-    (None, "") when no account matches."""
+    Used by OTP login and password reset, which prove phone OWNERSHIP rather than a
+    password — so unlike `_login_subject_with_password` there is no secret available
+    to disambiguate with when a number exists in both tables. The AppUser therefore
+    wins by deliberate policy, not by accident of ordering:
+
+    an OTP proves possession of the number and nothing more, so on an ambiguous
+    number we issue the LESSER privilege instead of silently minting an admin
+    session. The consequence to be aware of: for a colliding number, OTP login
+    yields a user session, and password reset re-keys the app_users row while
+    leaving the admin credential untouched.
+
+    Account creation now refuses to create such a collision on all three paths
+    (user_signup here, users.save_user, admin.save_admin_user), so this can only
+    affect rows predating those guards. The warning below is the signal that one
+    needs cleaning up."""
     user_row = _lookup_user_by_phone(db, phone)
+    admin_row = _lookup_admin_by_phone(db, phone)
+    if user_row is not None and admin_row is not None:
+        LOGGER.warning(
+            "auth.lookup ambiguous-identifier: app_users and admin_users both match "
+            "phone=%s — issuing the app-user session; one of these rows should be removed",
+            _mask_phone(phone),
+        )
     if user_row is not None:
         return user_row, "user"
-    admin_row = _lookup_admin_by_phone(db, phone)
     if admin_row is not None:
         return admin_row, "admin"
     return None, ""

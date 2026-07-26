@@ -21,6 +21,7 @@ from phone_utils import phone_lookup_candidates
 from users import _check_account_status
 from supabase_store import (
     AdminUser,
+    AppUser,
     CustomerOrder,
     DiscountRule,
     ESimLifecycleEvent,
@@ -280,6 +281,22 @@ def register_admin_routes(app: FastAPI, get_db: Callable[..., Any]) -> None:
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail="Only an owner can modify an owner account",
                 )
+
+        # Refuse a phone that already belongs to an app_users row. app_users.phone
+        # and admin_users.phone carry INDEPENDENT unique constraints, so the same
+        # number can end up in both tables — and that collision makes every
+        # phone-keyed auth path ambiguous: password login has to try both rows, and
+        # OTP login / password reset have to pick one by precedence. This is the
+        # mirror of the guard on POST /admin/users (users.py) and of the one signup
+        # has always had, closing the last way to create the condition.
+        conflicting_user = db.scalar(
+            _select(AppUser).where(AppUser.phone.in_(phone_lookup_candidates(payload.phone)))
+        )
+        if conflicting_user is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This phone is already used by an app user account.",
+            )
         data = payload.model_dump(by_alias=False)
         password = data.pop("password", None)
         if password is not None:
