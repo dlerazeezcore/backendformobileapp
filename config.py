@@ -18,7 +18,12 @@ DEFAULT_AUTH_SECRET_KEY = "change-me-before-production"
 # user who does not open the app at all in that window. Override with
 # AUTH_TOKEN_TTL_SECONDS. NOTE: these bearer tokens are not individually
 # revocable — rotating AUTH_SECRET_KEY invalidates all sessions at once.
-DEFAULT_AUTH_TOKEN_TTL_SECONDS = 60 * 24 * 60 * 60
+# Raised from 60 days to 10 years: users stay signed in until THEY sign out.
+# This is only safe because sessions are now revocable — every token carries the
+# account's ``token_epoch`` and is rejected once that counter moves (see
+# auth.require_active_subject). Without that, an unexpiring token would be a
+# permanent credential that could never be withdrawn.
+DEFAULT_AUTH_TOKEN_TTL_SECONDS = 3650 * 24 * 60 * 60
 DEFAULT_FIB_PAYMENT_BASE_URL = "https://fib.prod.fib.iq"
 DEFAULT_FIB_PAYMENT_REDIRECT_URI = "tulip://payment/result"
 DEFAULT_VERIFYWAY_BASE_URL = "https://api.verifyway.com/api/v1/"
@@ -126,7 +131,11 @@ class Settings(BaseSettings):
     verifyway_otp_resend_cooldown_seconds: int = Field(
         default=60, ge=0, alias="VERIFYWAY_OTP_RESEND_COOLDOWN_SECONDS"
     )
-    verifyway_otp_max_attempts: int = Field(default=5, ge=1, alias="VERIFYWAY_OTP_MAX_ATTEMPTS")
+    # Raised from 5 to 8: the apps now verify the moment the last digit is typed,
+    # so an ordinary mistype spends an attempt where it used to cost nothing until
+    # the user pressed a button. 8 keeps a fumbling user out of a lockout while
+    # still being far below anything useful for guessing a 4-digit code.
+    verifyway_otp_max_attempts: int = Field(default=8, ge=1, alias="VERIFYWAY_OTP_MAX_ATTEMPTS")
     wings_auth_token: str | None = Field(default=None, alias="WINGS_AUTH_TOKEN")
     wings_base_url: str = Field(default="https://wings.laveen-air.com/RIAM_main/rest/api", alias="WINGS_BASE_URL")
     wings_search_url: str | None = Field(default=None, alias="WINGS_SEARCH_URL")

@@ -455,6 +455,9 @@ class AppUser(TimeMixin, Base):
     name: Mapped[str] = mapped_column(String(255))
     email: Mapped[str | None] = mapped_column(String(255))
     password_hash: Mapped[str | None] = mapped_column(String(255))
+    # Bumping this invalidates every token minted for this account (see auth.py
+    # require_active_subject). Sessions are otherwise unrevocable bearer tokens.
+    token_epoch: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
     status: Mapped[str] = mapped_column(String(32), default="active", nullable=False, index=True)
     is_loyalty: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     notes: Mapped[str | None] = mapped_column(Text)
@@ -481,6 +484,8 @@ class AdminUser(TimeMixin, Base):
     name: Mapped[str] = mapped_column(String(255))
     email: Mapped[str | None] = mapped_column(String(255))
     password_hash: Mapped[str | None] = mapped_column(String(255))
+    # See AppUser.token_epoch — same revocation mechanism for staff accounts.
+    token_epoch: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
     status: Mapped[str] = mapped_column(String(32), default="active", nullable=False, index=True)
     role: Mapped[str] = mapped_column(String(64), default="admin", nullable=False, index=True)
     can_manage_users: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)

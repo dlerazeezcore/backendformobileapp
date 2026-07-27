@@ -122,6 +122,77 @@ class PublicUserSignupTest(unittest.TestCase):
             self.assertEqual(row.status, "active")
             self.assertTrue(verify_password("StrongPass123", row.password_hash))
 
+    def test_signup_with_only_a_phone_number_succeeds(self) -> None:
+        """Sign-up asks for a phone number and nothing else.
+
+        The resulting account has an EMPTY name (the "not chosen yet" state the apps
+        render as the phone number) and NO password, so it can only sign in by
+        WhatsApp code until one is set.
+        """
+        phone = "+9647700000200"
+        with TestClient(create_app()) as client:
+            response = client.post(
+                "/api/v1/auth/user/signup",
+                json={"phone": phone, "verificationToken": _vtoken(phone)},
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+            payload = response.json()
+            self.assertTrue(payload.get("accessToken"))
+            self.assertEqual(payload.get("name"), "")
+            self.assertEqual(payload.get("phone"), phone)
+
+            # Password login must NOT work — there is no password to match.
+            pw_login = client.post(
+                "/api/v1/auth/user/login",
+                json={"phone": phone, "password": "AnythingAtAll123"},
+            )
+            self.assertEqual(pw_login.status_code, 401, pw_login.text)
+
+            # OTP login is the way in.
+            otp_login = client.post(
+                "/api/v1/auth/user/otp-login",
+                json={"phone": phone, "verificationToken": _vtoken(phone)},
+            )
+            self.assertEqual(otp_login.status_code, 200, otp_login.text)
+
+        with self.session_factory() as session:
+            row = session.scalar(select(AppUser).where(AppUser.phone == phone))
+            assert row is not None
+            self.assertEqual(row.name, "")
+            self.assertIsNone(row.password_hash)
+            self.assertEqual(row.status, "active")
+
+    def test_signup_still_accepts_a_name_and_password_from_older_builds(self) -> None:
+        """Back-compat: builds already in the wild still post both fields."""
+        phone = "+9647700000201"
+        with TestClient(create_app()) as client:
+            response = client.post(
+                "/api/v1/auth/user/signup",
+                json={
+                    "phone": phone,
+                    "name": "Legacy Client",
+                    "password": "StrongPass123",
+                    "verificationToken": _vtoken(phone),
+                },
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json().get("name"), "Legacy Client")
+            login = client.post(
+                "/api/v1/auth/user/login",
+                json={"phone": phone, "password": "StrongPass123"},
+            )
+            self.assertEqual(login.status_code, 200, login.text)
+
+    def test_signup_rejects_a_one_character_name(self) -> None:
+        """Absent is fine; present-but-junk is not."""
+        phone = "+9647700000202"
+        with TestClient(create_app()) as client:
+            response = client.post(
+                "/api/v1/auth/user/signup",
+                json={"phone": phone, "name": "  x  ", "verificationToken": _vtoken(phone)},
+            )
+            self.assertEqual(response.status_code, 422, response.text)
+
     def test_login_falls_through_to_admin_row_sharing_the_same_phone(self) -> None:
         """An app_users row must not shadow an admin_users row on password login.
 

@@ -45,10 +45,19 @@ class LoginPayload(BaseModel):
 
 class SignupPayload(BaseModel):
     phone: str
-    name: str = Field(min_length=2, max_length=255)
+    # Sign-up asks for a phone number and NOTHING else, so both of these are
+    # optional. An account with no name renders as its phone number until the user
+    # sets one in Profile (the empty string is the "not chosen yet" state — the
+    # column is NOT NULL but has no minimum length). An account with no password
+    # signs in by WhatsApp code only: _login_subject_with_password rejects a NULL
+    # hash, so the user takes the forgot-password flow or an admin reset to get one.
+    #
+    # Both stay ACCEPTED rather than removed, so older app builds that still post a
+    # name and password keep working unchanged.
+    name: str | None = Field(default=None, max_length=255)
     # max_length bounds the scrypt input so an oversized payload can't be used
     # to burn CPU on password hashing.
-    password: str = Field(min_length=8, max_length=128)
+    password: str | None = Field(default=None, min_length=8, max_length=128)
     # Proof of WhatsApp OTP ownership of `phone`, minted by POST /otp/verify.
     # Signup requires a verified phone (product rule: sign up with password + OTP).
     verification_token: str = Field(alias="verificationToken")
@@ -181,6 +190,7 @@ def create_access_token(
     subject_type: str,
     secret_key: str,
     ttl_seconds: int,
+    token_epoch: int = 0,
 ) -> str:
     now = int(time.time())
     payload = {
@@ -188,6 +198,11 @@ def create_access_token(
         "phone": phone,
         "typ": subject_type,
         "iat": now,
+        # The account's revocation counter at mint time. require_active_subject
+        # rejects the token once the account's epoch moves past it, which is the
+        # only way to withdraw a session — these tokens are otherwise valid until
+        # they expire, and the lifetime is now effectively permanent.
+        "epo": int(token_epoch or 0),
         "exp": now + ttl_seconds,
     }
     header_segment = _urlsafe_b64encode(_json_dumps({"alg": "HS256", "typ": "JWT"}))
@@ -321,6 +336,19 @@ def require_active_subject(
         raise _api_error(status.HTTP_401_UNAUTHORIZED, "AUTH_SUBJECT_NOT_FOUND", "Auth subject not found")
     if not _is_row_active(row):
         raise _api_error(status.HTTP_403_FORBIDDEN, "AUTH_SUBJECT_INACTIVE", "Inactive account")
+    # Revocation check. Tokens minted before this mechanism existed carry no "epo"
+    # claim and are read as 0 — the same as every account's starting epoch — so
+    # deploying this does NOT sign existing users out. A token only dies once
+    # something deliberately bumps the account's epoch: sign-out-everywhere, a
+    # password reset by an admin, or the user changing their own password.
+    claimed_epoch = claims.get("epo")
+    claimed_epoch = claimed_epoch if isinstance(claimed_epoch, int) else 0
+    if claimed_epoch < int(row.token_epoch or 0):
+        raise _api_error(
+            status.HTTP_401_UNAUTHORIZED,
+            "AUTH_SESSION_REVOKED",
+            "This session was ended. Please sign in again.",
+        )
     if app_version is not None:
         _stamp_app_version(db, row, app_version)
     return row
@@ -408,6 +436,7 @@ def _issue_token(row: AppUser | AdminUser, *, subject_type: str) -> dict[str, An
         subject_type=subject_type,
         secret_key=settings.auth_secret_key,
         ttl_seconds=settings.auth_token_ttl_seconds,
+        token_epoch=int(row.token_epoch or 0),
     )
     response = TokenResponse(accessToken=token, expiresIn=settings.auth_token_ttl_seconds)
     return response.model_dump(by_alias=True, exclude_none=True)
@@ -684,8 +713,11 @@ def register_auth_routes(
     ) -> dict[str, Any]:
         normalized_phone = _normalize_and_validate_signup_phone(payload.phone)
         _log_phone_lookup("auth.user.signup", payload.phone, normalized_phone)
+        # An ABSENT name is fine — that is the default now, and the apps display the
+        # phone number instead. A name that IS supplied still has to be real, so a
+        # stray space or a single character cannot become someone's display name.
         normalized_name = str(payload.name or "").strip()
-        if len(normalized_name) < 2:
+        if normalized_name and len(normalized_name) < 2:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="Name must be at least 2 characters.",
@@ -726,7 +758,7 @@ def register_auth_routes(
                 phone=normalized_phone,
                 name=normalized_name,
                 status="active",
-                password_hash=hash_password(payload.password),
+                password_hash=hash_password(payload.password) if payload.password else None,
                 last_login_at=utcnow(),
             )
             db.add(user_row)
@@ -811,10 +843,33 @@ def register_auth_routes(
                 "This account is not active. Please contact support.",
             )
         row.password_hash = hash_password(payload.new_password)
+        # Resetting a forgotten password must evict every OTHER device: the usual
+        # reason for doing this is that someone else has the account. The session
+        # issued below is minted AFTER the bump, so this device stays signed in.
+        row.token_epoch = int(row.token_epoch or 0) + 1
         row.last_login_at = utcnow()
         db.commit()
         db.refresh(row)
         return _issue_subject_session(row, subject_type=subject_type)
+
+    @app.post("/api/v1/auth/logout-all")
+    @app.post("/auth/logout-all")
+    def auth_logout_all(
+        claims: dict[str, Any] = Depends(get_token_claims),
+        db: Session = Depends(get_db),
+    ) -> dict[str, Any]:
+        """Sign out of every device, including this one.
+
+        Ordinary sign-out is client-side only — it drops the local copy of the
+        token while the token itself stays valid to anyone who has it. This is the
+        lever that actually withdraws them: bumping the epoch invalidates every
+        token ever minted for the account, so the caller must sign in again too.
+        """
+        row = require_active_subject(db, claims=claims)
+        row.token_epoch = int(row.token_epoch or 0) + 1
+        row.updated_at = utcnow()
+        db.commit()
+        return {"ok": True, "signedOutEverywhere": True}
 
     @app.post("/api/v1/auth/refresh")
     @app.post("/auth/refresh")
@@ -845,12 +900,14 @@ def register_auth_routes(
     ) -> dict[str, Any]:
         settings = get_settings()
         claims = decode_access_token(token, secret_key=settings.auth_secret_key)
-        subject_type = claims["typ"]
-        subject_id = claims["sub"]
-        if subject_type == "admin":
-            row = db.scalar(select(AdminUser).where(AdminUser.id == subject_id))
-            if row is None:
-                raise _api_error(status.HTTP_401_UNAUTHORIZED, "AUTH_SUBJECT_NOT_FOUND", "Auth subject not found")
+        # Routed through require_active_subject so this endpoint enforces the same
+        # rules as every other authenticated route. It previously loaded the row
+        # itself and checked ONLY that it existed, so a revoked session — and a
+        # blocked account — still got a 200 here. The client calls this on every
+        # launch, so it is exactly where a withdrawn session must be caught.
+        # _stamp_app_version is applied inside (it no-ops for admin subjects).
+        row = require_active_subject(db, claims=claims, app_version=x_app_version)
+        if isinstance(row, AdminUser):
             return {
                 "subjectType": "admin",
                 "id": row.id,
@@ -868,12 +925,8 @@ def register_auth_routes(
                     "canSendPush": row.can_send_push,
                 },
             }
-        row = db.scalar(select(AppUser).where(AppUser.id == subject_id))
-        if row is None:
-            raise _api_error(status.HTTP_401_UNAUTHORIZED, "AUTH_SUBJECT_NOT_FOUND", "Auth subject not found")
-        # Stamp the app build this user is running (sent by the client on every
-        # request; /auth/me fires on each launch). Write only on change.
-        _stamp_app_version(db, row, x_app_version)
+        # The app build this user is running was already stamped by
+        # require_active_subject above (it fires on each launch; writes only on change).
         return {
             "subjectType": "user",
             "id": row.id,
@@ -959,6 +1012,7 @@ def register_auth_routes(
         # the preference fields above); a null password is a no-op.
         # SEC hardening: the current password must be presented and verified,
         # so a stolen bearer token can't be parlayed into a permanent takeover.
+        rotated_session = False
         if "password" in provided_fields and payload.password and isinstance(row, AppUser):
             if not verify_password(payload.current_password or "", row.password_hash):
                 raise _api_error(
@@ -967,6 +1021,11 @@ def register_auth_routes(
                     "Current password is incorrect",
                 )
             row.password_hash = hash_password(payload.password)
+            # Evict every other device — changing your password should end sessions
+            # you no longer trust. That would log this caller out too, so the
+            # response carries a freshly minted token for the client to adopt.
+            row.token_epoch = int(row.token_epoch or 0) + 1
+            rotated_session = True
 
         row.updated_at = utcnow()
         db.commit()
@@ -990,7 +1049,7 @@ def register_auth_routes(
                     "canSendPush": row.can_send_push,
                 },
             }
-        return {
+        response: dict[str, Any] = {
             "subjectType": "user",
             "id": row.id,
             "userId": row.id,
@@ -1003,6 +1062,11 @@ def register_auth_routes(
             "preferredCurrency": row.preferred_currency,
             "notificationsEnabled": row.notifications_enabled,
         }
+        if rotated_session:
+            # Only present when the password changed. The client swaps its stored
+            # token for this one; every other device is now holding a dead token.
+            response.update(_issue_token(row, subject_type="user"))
+        return response
 
     @app.delete("/api/v1/auth/me")
     @app.delete("/auth/me")

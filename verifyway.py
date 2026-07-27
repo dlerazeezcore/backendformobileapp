@@ -376,9 +376,15 @@ def register_verifyway_routes(app: FastAPI) -> None:
         )
 
         if not _check_challenge(payload.challenge, normalized, payload.code.strip()):
+            # Machine-readable code so clients can show this in the user's own
+            # language — this is the single most common auth error there is, and a
+            # bare English string is what an Arabic or Kurdish user was seeing.
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Invalid or expired code. Please request a new one.",
+                detail={
+                    "code": "AUTH_OTP_INVALID",
+                    "message": "Invalid or expired code. Please request a new one.",
+                },
             )
 
         return {

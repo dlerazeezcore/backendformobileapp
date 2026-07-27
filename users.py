@@ -381,9 +381,9 @@ def register_user_routes(app: FastAPI, get_db: Callable[..., Any]) -> None:
         to their defaults — so using it to change a password quietly wiped
         unrelated account state.
 
-        NOTE: sessions are stateless bearer tokens with no revocation list, so
-        changing the password does NOT sign the user out of existing sessions. To
-        cut off access, also block the account (PATCH /admin/users/{id}).
+        Bumping token_epoch evicts every device the user is currently signed in on,
+        which is the point when you are resetting a password for someone who has
+        lost control of their account. They sign in again with the new password.
         """
         # Per-ADMIN key, not per-IP: behind the load balancer every IP-scoped
         # bucket is shared by the whole company, so an IP limit here would let one
@@ -407,6 +407,7 @@ def register_user_routes(app: FastAPI, get_db: Callable[..., Any]) -> None:
         # forcing the admin to unblock first.
         had_password = bool(row.password_hash)
         row.password_hash = hash_password(payload.password)
+        row.token_epoch = int(row.token_epoch or 0) + 1
         row.updated_at = utcnow()
         db.commit()
         db.refresh(row)
