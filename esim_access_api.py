@@ -2617,6 +2617,23 @@ def _require_valid_esim_webhook_secret(
         )
 
 
+async def stop_periodic_purchase_recovery_worker(app: FastAPI) -> None:
+    """Cancel and await the background purchase-recovery task, if running.
+
+    Invoked from app.py's lifespan shutdown, alongside the usage-sync worker.
+    """
+    task = getattr(app.state, "purchase_recovery_task", None)
+    if task is None:
+        return
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    finally:
+        app.state.purchase_recovery_task = None
+
+
 async def stop_periodic_usage_sync_worker(app: FastAPI) -> None:
     """Cancel and await the background eSIM usage-sync task, if running.
 
@@ -2654,6 +2671,41 @@ def register_esim_access_routes(
         minimum=0.0,
     )
     usage_sync_lock = asyncio.Lock()
+
+    # --- Purchase recovery worker -------------------------------------------
+    # Deliver FIB charges whose app never placed the order/top-up. The GitHub
+    # Action that drives the same endpoint stays as a backstop, but it cannot be
+    # the primary trigger: measured over 41.6h against a */15 schedule, GitHub
+    # ran it 40 times instead of 166 — median gap 52 minutes, worst 304. That is
+    # hours of a customer sitting charged with nothing delivered. This process is
+    # already up 24/7, so it can simply do it on time.
+    #
+    # Overlapping with the cron (or with another worker) is safe by construction:
+    # a duplicate reconcile is stopped by uq_payment_attempts_provider_payment_id,
+    # and a duplicate finalize is stopped by the live-claim yield in
+    # _verify_fib_payment_for_managed_order. Both are the same guards the client
+    # path relies on.
+    #
+    # Enabled by DEFAULT, unlike the usage sync: this one is the difference
+    # between a charged customer getting their eSIM or not, so a deployment that
+    # sets nothing must still be protected.
+    purchase_recovery_enabled = _read_bool_env("PURCHASE_RECOVERY_ENABLED", default=True)
+    purchase_recovery_interval_seconds = ESimAccessAPI._read_float_env(
+        "PURCHASE_RECOVERY_INTERVAL_SECONDS",
+        300.0,
+        minimum=60.0,
+    )
+    # Let migrations finish and the FIB client settle before the first pass; a
+    # cold boot has nothing urgent to recover that one minute will lose.
+    purchase_recovery_initial_delay_seconds = ESimAccessAPI._read_float_env(
+        "PURCHASE_RECOVERY_INITIAL_DELAY_SECONDS",
+        60.0,
+        minimum=0.0,
+    )
+    purchase_recovery_limit = ESimAccessAPI._read_int_env(
+        "PURCHASE_RECOVERY_LIMIT", 50, minimum=1
+    )
+    purchase_recovery_lock = asyncio.Lock()
     exchange_rate_settings_cache: dict[str, Any] | None = None
     exchange_rate_settings_retry_after = 0.0
     public_db_failure_backoff_seconds = max(float(os.getenv("PUBLIC_DB_FAILURE_BACKOFF_SECONDS", "15")), 0.0)
@@ -2901,6 +2953,83 @@ def register_esim_access_routes(
     # @app.on_event("startup") handler). Exposed on app.state so the lifespan can
     # invoke it once the DB/provider runtime state is initialized.
     app.state.start_esim_usage_sync_worker = _start_periodic_usage_sync_worker
+
+    async def _run_periodic_purchase_recovery_once() -> dict[str, Any]:
+        session_factory = getattr(app.state, "db_session_factory", None)
+        esim_provider = getattr(app.state, "esim_access_api", None)
+        fib_provider = getattr(app.state, "fib_payment_api", None)
+        if session_factory is None or esim_provider is None:
+            return {"enabled": False, "reason": "runtime state unavailable"}
+        if fib_provider is None:
+            return {"enabled": False, "reason": "FIB payments not configured"}
+        # A slow pass must never stack on itself — the next tick just waits.
+        if purchase_recovery_lock.locked():
+            return {"enabled": True, "skipped": True, "reason": "recovery already in progress"}
+
+        async with purchase_recovery_lock:
+            db = session_factory()
+            try:
+                return {
+                    "enabled": True,
+                    **await sweep_unprovisioned_fib_orders(
+                        esim_provider=esim_provider,
+                        fib_provider=fib_provider,
+                        db=db,
+                        limit=purchase_recovery_limit,
+                    ),
+                }
+            finally:
+                db.close()
+
+    async def _periodic_purchase_recovery_worker() -> None:
+        if purchase_recovery_initial_delay_seconds > 0:
+            await asyncio.sleep(purchase_recovery_initial_delay_seconds)
+        while True:
+            try:
+                summary = await _run_periodic_purchase_recovery_once()
+                # Only speak up when something happened. A quiet pass is the
+                # normal case and logging it every 5 minutes would bury the runs
+                # that actually delivered money-critical work.
+                if summary.get("finalized") or summary.get("failed") or (
+                    summary.get("reconciled", {}).get("recovered")
+                    or summary.get("reconciled", {}).get("failed")
+                ):
+                    LOGGER.info("Scheduled purchase recovery summary: %s", summary)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # pragma: no cover - background worker protection
+                LOGGER.exception("Scheduled purchase recovery failed: %s", exc)
+            await asyncio.sleep(purchase_recovery_interval_seconds)
+
+    async def _start_periodic_purchase_recovery_worker() -> None:
+        if not purchase_recovery_enabled:
+            LOGGER.warning(
+                "Scheduled purchase recovery DISABLED by PURCHASE_RECOVERY_ENABLED — "
+                "paid-but-undelivered FIB charges will only be recovered when the "
+                "GitHub Action cron happens to run."
+            )
+            return
+        session_factory = getattr(app.state, "db_session_factory", None)
+        if session_factory is None:
+            LOGGER.error("Scheduled purchase recovery skipped: runtime state unavailable.")
+            return
+        if getattr(app.state, "fib_payment_api", None) is None:
+            LOGGER.info("Scheduled purchase recovery skipped: FIB payments not configured.")
+            return
+        existing_task = getattr(app.state, "purchase_recovery_task", None)
+        if existing_task is not None and not existing_task.done():
+            return
+        app.state.purchase_recovery_task = asyncio.create_task(
+            _periodic_purchase_recovery_worker()
+        )
+        LOGGER.info(
+            "Scheduled purchase recovery started: initial_delay=%ss interval=%ss limit=%s",
+            purchase_recovery_initial_delay_seconds,
+            purchase_recovery_interval_seconds,
+            purchase_recovery_limit,
+        )
+
+    app.state.start_purchase_recovery_worker = _start_periodic_purchase_recovery_worker
 
 
     @app.post("/api/v1/esim-access/packages/query")

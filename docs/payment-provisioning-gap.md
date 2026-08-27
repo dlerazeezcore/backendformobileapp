@@ -57,7 +57,7 @@ never end up with two eSIMs — or a stuck 409 — for one charge.
 > as an idempotent resubmit" cuts both ways: the client and the finalizer share
 > one id, so BOTH passed the guard and both could reach `order_profiles`. What
 > prevented a double provider spend was the grace window, not the id. See
-> [Cron is now the only recovery path](#cron-is-now-the-only-recovery-path-so-it-runs-tighter).
+> [Recovery runs in-process](#recovery-runs-in-process-the-github-cron-is-only-a-backstop).
 
 **2. A server-side finalizer** (`Backend/esim_access_api.py`):
 - `finalize_paid_fib_order(...)` provisions ONE confirmed-paid, unbound payment.
@@ -259,11 +259,28 @@ Confirmation is now exactly two things, both ours: the client polling
 `GET /payments/fib/{id}`, and the reconciler above. If FIB ever offers a signed
 callback contract, `git log` has the implementation.
 
-## Cron is now the only recovery path, so it runs tighter
+## Recovery runs in-process; the GitHub cron is only a backstop
 
-Every 5 minutes instead of 15 (`finalize-unprovisioned-orders.yml`). GitHub runs
-scheduled workflows best-effort and delays them under load, so treat it as
-"usually ~5 minutes, sometimes 15".
+**Do not rely on the GitHub Action.** It is not a 15-minute (or 5-minute) timer.
+Measured over 41.6 hours on the `*/15` schedule, GitHub ran the job **40 times
+where the expression asks for 166** — median gap 52 minutes, worst **304**. A
+customer charged for an eSIM they never received cannot wait on that.
+
+So the sweep also runs inside the backend, which is already up 24/7:
+`PURCHASE_RECOVERY_*` in `esim_access_api.register_esim_access_routes`, started
+and stopped from `app.py`'s lifespan next to the usage-sync worker. Default
+interval 300s, initial delay 60s, and **enabled by default** — unlike the usage
+sync, because the failure mode here is a charged customer with nothing
+delivered, so a deployment that configures nothing must still be covered. The
+Action stays as a backstop and the manual admin endpoint is unchanged.
+
+Overlap between the two triggers (and between workers, if `WEB_CONCURRENCY`
+rises) is safe by construction, using guards the client path already relies on:
+a duplicate reconcile is stopped by `uq_payment_attempts_provider_payment_id`,
+and a duplicate finalize by the live-claim yield below. A slow pass never stacks
+on itself (`purchase_recovery_lock`), and a failing pass never kills the loop.
+
+The Action's own expression went 15 -> 5 minutes anyway, which costs nothing.
 
 Tightening the schedule needed a real fix first, not just a smaller number.
 `_ensure_attempt_free_for_order` treats a claim carrying the SAME order id as

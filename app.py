@@ -38,6 +38,7 @@ from esim_access_api import (
     ESimAccessAPIError,
     ESimAccessHTTPError,
     register_esim_access_routes,
+    stop_periodic_purchase_recovery_worker,
     stop_periodic_usage_sync_worker,
 )
 from fib_payment_api import (
@@ -250,11 +251,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         start_usage_sync = getattr(app.state, "start_esim_usage_sync_worker", None)
         if start_usage_sync is not None:
             await start_usage_sync()
+        # Purchase recovery: deliver FIB charges the app never turned into an
+        # order/top-up. The GitHub Action driving the same endpoint stays as a
+        # backstop, but GitHub throttles scheduled workflows hard (measured:
+        # 40 runs where */15 asked for 166, worst gap 5 hours), and a charged
+        # customer waiting on an eSIM cannot be left to that.
+        start_purchase_recovery = getattr(app.state, "start_purchase_recovery_worker", None)
+        if start_purchase_recovery is not None:
+            await start_purchase_recovery()
         yield
         # Stop the background eSIM usage-sync worker before tearing down the
         # provider/DB it depends on (replaces esim_access_api's deprecated
         # @app.on_event("shutdown") handler).
         await stop_periodic_usage_sync_worker(app)
+        await stop_periodic_purchase_recovery_worker(app)
         await app.state.esim_access_api.close()
         if app.state.fib_payment_api is not None:
             await app.state.fib_payment_api.close()
