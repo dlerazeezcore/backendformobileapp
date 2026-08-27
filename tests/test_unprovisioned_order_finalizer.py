@@ -28,6 +28,8 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from config import get_settings
 from esim_access_api import (
+    _managed_order_payload_from_intent,
+    _verify_fib_payment_for_managed_order,
     finalize_paid_fib_order,
     finalize_paid_fib_topup,
     register_esim_access_routes,
@@ -304,6 +306,92 @@ class UnprovisionedOrderFinalizerTest(unittest.TestCase):
         # Just-paid: the app may still be placing the order itself.
         self.assertIsNone(self._finalize(attempt_id, fib=fib, grace_seconds=300))
         self.assertEqual(self.esim_provider.order_calls, 0)
+
+    def test_finalizer_yields_to_a_live_client_claim(self) -> None:
+        """The grace window is not the only thing between the client and the
+        finalizer. The replay guard waves through a claim carrying the SAME order
+        id — deliberate, so a user can retry their own checkout — which means
+        both actors could reach the provider and bill it twice. Our unique
+        constraint on provider_transaction_id only fires afterwards, so the
+        finalizer has to back off at the claim itself."""
+        expected = self._expected_total()
+        attempt_id = self._seed_attempt(
+            provider_payment_id="PAY-CLAIM-1",
+            amount_minor=expected,
+            metadata={
+                "orderIntent": self._order_intent(transaction_id="APP-CLAIM-1"),
+                # The client claimed it seconds ago and is mid-provision.
+                "orderClaim": {
+                    "transactionId": "APP-CLAIM-1",
+                    "claimedAt": utcnow().isoformat(),
+                },
+            },
+        )
+        fib = _FakeFibProvider(status="PAID", amount=expected)
+
+        self.assertIsNone(self._finalize(attempt_id, fib=fib))
+        self.assertEqual(self.esim_provider.order_calls, 0, "never bill the provider twice")
+
+    def test_finalizer_retries_a_stale_claim(self) -> None:
+        """A process that died between claiming and provisioning must not wedge
+        the payment forever — past the staleness window the finalizer takes it."""
+        expected = self._expected_total()
+        attempt_id = self._seed_attempt(
+            provider_payment_id="PAY-CLAIM-2",
+            amount_minor=expected,
+            metadata={
+                "orderIntent": self._order_intent(transaction_id="APP-CLAIM-2"),
+                "orderClaim": {
+                    "transactionId": "APP-CLAIM-2",
+                    "claimedAt": (utcnow() - timedelta(hours=2)).isoformat(),
+                },
+            },
+        )
+        fib = _FakeFibProvider(status="PAID", amount=expected)
+
+        self.assertIsNotNone(self._finalize(attempt_id, fib=fib))
+        self.assertEqual(self.esim_provider.order_calls, 1)
+
+    def test_client_retry_of_its_own_claim_is_still_allowed(self) -> None:
+        """The guard above must not leak into the client path: a customer
+        retrying their own checkout after a failure has to get through, or the
+        yield would strand exactly the person it was meant to protect."""
+        expected = self._expected_total()
+        attempt_id = self._seed_attempt(
+            provider_payment_id="PAY-CLAIM-3",
+            amount_minor=expected,
+            metadata={
+                "orderIntent": self._order_intent(transaction_id="APP-CLAIM-3"),
+                "orderClaim": {
+                    "transactionId": "APP-CLAIM-3",
+                    "claimedAt": utcnow().isoformat(),
+                },
+            },
+        )
+        payload = _managed_order_payload_from_intent(
+            self._order_intent(transaction_id="APP-CLAIM-3"),
+            user_snapshot={
+                "phone": self.user_phone,
+                "name": "Buyer",
+                "email": None,
+                "status": "active",
+                "is_loyalty": False,
+            },
+            provider_payment_id="PAY-CLAIM-3",
+        )
+
+        async def _run():
+            with self.session_factory() as session:
+                return await _verify_fib_payment_for_managed_order(
+                    fib_provider=_FakeFibProvider(status="PAID", amount=expected),
+                    db=session,
+                    payload=payload,
+                    auth_user_id=self.user_id,
+                    # The client never yields — this is the default.
+                )
+
+        verified_attempt_id, _ = asyncio.run(_run())
+        self.assertEqual(verified_attempt_id, attempt_id)
 
     def test_payment_already_used_for_an_order_is_skipped(self) -> None:
         expected = self._expected_total()

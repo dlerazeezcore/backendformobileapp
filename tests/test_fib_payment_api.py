@@ -26,7 +26,7 @@ from supabase_store import AdminUser, AppUser, Base, PaymentAttempt, PaymentProv
 
 
 class FIBPaymentAPITest(unittest.IsolatedAsyncioTestCase):
-    async def test_create_payment_uses_default_callback_and_redirect(self) -> None:
+    async def test_create_payment_registers_no_callback_and_uses_the_redirect(self) -> None:
         seen_requests: list[tuple[str, dict[str, Any]]] = []
 
         def handler(request: httpx.Request) -> httpx.Response:
@@ -56,7 +56,6 @@ class FIBPaymentAPITest(unittest.IsolatedAsyncioTestCase):
             client_id="cid",
             client_secret="secret",
             base_url="https://fib.stage.fib.iq",
-            default_status_callback_url="https://backend.example.com/api/v1/payments/fib/webhook",
             default_redirect_uri="tulip://payment/result",
             transport=httpx.MockTransport(handler),
         )
@@ -72,20 +71,17 @@ class FIBPaymentAPITest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(seen_requests), 1)
         auth_header, request_body = seen_requests[0]
         self.assertEqual(auth_header, "Bearer token-123")
-        self.assertEqual(
-            request_body.get("statusCallbackUrl"),
-            "https://backend.example.com/api/v1/payments/fib/webhook",
-        )
+        # We never ask FIB to call us back. FIB does not sign its status callbacks,
+        # so one could never be trusted; confirmation is polling plus the
+        # server-side reconciler. Registering a callback would only earn retries
+        # against an endpoint that no longer exists.
+        self.assertNotIn("statusCallbackUrl", request_body)
+        # The redirect is unrelated and must survive — it is what returns the
+        # customer to the app after they pay.
         self.assertEqual(request_body.get("redirectUri"), "tulip://payment/result")
 
 
 class _FakeProvider:
-    webhook_secret = "whsec"
-    # The route's plaintext-secret fallback is now secure-by-default (False),
-    # mirroring FIB_WEBHOOK_ALLOW_PLAINTEXT_SECRET in config.py. These tests
-    # exercise the X-FIB-WEBHOOK-SECRET header path, so opt in explicitly.
-    webhook_allow_plaintext_secret = True
-
     async def create_payment(self, payload: CreatePaymentRequest) -> CreatePaymentResponse:
         _ = payload
         return CreatePaymentResponse(
@@ -111,9 +107,6 @@ class _FakeProvider:
     async def refund_payment(self, payment_id: str) -> None:
         _ = payment_id
 
-
-class _FakeProviderWithoutWebhookSecret(_FakeProvider):
-    webhook_secret = None
 
 
 class _StatefulFakeProvider(_FakeProvider):
@@ -355,45 +348,6 @@ class FIBPaymentRoutesTest(unittest.TestCase):
         self.assertEqual(response.json().get("success"), False)
         self.assertEqual(response.json().get("errorCode"), "FIB_PAYMENT_NOT_FOUND")
 
-    def test_webhook_requires_secret_when_configured(self) -> None:
-        rejected = self.client.post(
-            "/api/v1/payments/fib/webhook",
-            json={"paymentId": "fib-pay-1", "status": "PAID"},
-        )
-        self.assertEqual(rejected.status_code, 401)
-
-        accepted = self.client.post(
-            "/api/v1/payments/fib/webhook",
-            headers={"X-FIB-WEBHOOK-SECRET": "whsec"},
-            json={"paymentId": "fib-pay-1", "status": "PAID"},
-        )
-        self.assertEqual(accepted.status_code, 202)
-        self.assertEqual(accepted.json().get("success"), True)
-
-    def test_webhook_rejects_when_secret_is_not_configured(self) -> None:
-        app = FastAPI()
-
-        def _get_provider() -> _FakeProviderWithoutWebhookSecret:
-            return _FakeProviderWithoutWebhookSecret()
-
-        def _get_db() -> Generator[Session, None, None]:
-            session = self.session_factory()
-            try:
-                yield session
-            finally:
-                session.close()
-
-        register_fib_payment_routes(app, _get_provider, _get_db)
-        client = TestClient(app)
-
-        response = client.post(
-            "/api/v1/payments/fib/webhook",
-            headers={"X-FIB-WEBHOOK-SECRET": "anything"},
-            json={"paymentId": "fib-pay-1", "status": "PAID"},
-        )
-        self.assertEqual(response.status_code, 503)
-        self.assertEqual(response.json().get("errorCode"), "FIB_WEBHOOK_SECRET_NOT_CONFIGURED")
-
     def test_legacy_provider_routes_require_admin_token(self) -> None:
         payload = {
             "monetaryValue": {"amount": "1000", "currency": "IQD"},
@@ -414,40 +368,6 @@ class FIBPaymentRoutesTest(unittest.TestCase):
             headers=self.admin_headers,
         )
         self.assertEqual(admin_refund.status_code, 202)
-
-    def test_webhook_is_idempotent_by_provider_event_id(self) -> None:
-        payload = {
-            "amount": 5000,
-            "currency": "IQD",
-            "description": "Top-up checkout",
-            "metadata": {"transactionId": "tx-webhook-1", "customerUserId": self.known_user_id},
-        }
-        create_response = self.client.post("/api/v1/payments/fib/checkout", json=payload, headers=self.user_headers)
-        self.assertEqual(create_response.status_code, 200)
-
-        first = self.client.post(
-            "/api/v1/payments/fib/webhook",
-            headers={"X-FIB-WEBHOOK-SECRET": "whsec"},
-            json={"eventId": "evt-100", "paymentId": "fib-pay-1", "status": "PAID"},
-        )
-        self.assertEqual(first.status_code, 202)
-        self.assertEqual(first.json().get("transitionApplied"), True)
-
-        second = self.client.post(
-            "/api/v1/payments/fib/webhook",
-            headers={"X-FIB-WEBHOOK-SECRET": "whsec"},
-            json={"eventId": "evt-100", "paymentId": "fib-pay-1", "status": "PAID"},
-        )
-        self.assertEqual(second.status_code, 202)
-        self.assertEqual(second.json().get("duplicateEvent"), True)
-
-        with self.session_factory() as session:
-            events = session.scalars(select(PaymentProviderEvent)).all()
-            # 2 checkout marker events + 1 webhook event
-            self.assertEqual(len(events), 3)
-            paid_attempts = session.scalars(select(PaymentAttempt)).all()
-            self.assertEqual(len(paid_attempts), 1)
-            self.assertEqual(paid_attempts[0].status, "paid")
 
     def test_checkout_rejects_overlong_description(self) -> None:
         payload = {
@@ -510,42 +430,6 @@ class FIBPaymentRoutesTest(unittest.TestCase):
             assert row is not None
             self.assertEqual(row.status, "refunded")
 
-    def test_webhook_processes_refund_after_paid(self) -> None:
-        payload = {
-            "amount": 5000,
-            "currency": "IQD",
-            "description": "Top-up checkout",
-            "metadata": {"transactionId": "tx-webhook-refund", "customerUserId": self.known_user_id},
-        }
-        create_response = self.client.post("/api/v1/payments/fib/checkout", json=payload, headers=self.user_headers)
-        self.assertEqual(create_response.status_code, 200)
-
-        paid = self.client.post(
-            "/api/v1/payments/fib/webhook",
-            headers={"X-FIB-WEBHOOK-SECRET": "whsec"},
-            json={"paymentId": "fib-pay-1", "status": "PAID"},
-        )
-        self.assertEqual(paid.status_code, 202)
-        self.assertEqual(paid.json().get("transitionApplied"), True)
-        self.assertEqual(paid.json().get("normalizedStatus"), "paid")
-
-        # Same paymentId, no explicit eventId: must NOT be treated as a duplicate of the PAID event.
-        refunded = self.client.post(
-            "/api/v1/payments/fib/webhook",
-            headers={"X-FIB-WEBHOOK-SECRET": "whsec"},
-            json={"paymentId": "fib-pay-1", "status": "REFUNDED"},
-        )
-        self.assertEqual(refunded.status_code, 202)
-        self.assertNotEqual(refunded.json().get("duplicateEvent"), True)
-        self.assertEqual(refunded.json().get("normalizedStatus"), "refunded")
-
-        with self.session_factory() as session:
-            row = session.scalar(
-                select(PaymentAttempt).where(PaymentAttempt.transaction_id == "tx-webhook-refund")
-            )
-            self.assertIsNotNone(row)
-            assert row is not None
-            self.assertEqual(row.status, "refunded")
 
 
 if __name__ == "__main__":

@@ -81,8 +81,6 @@ DEFAULT_CORS_ALLOW_ORIGIN_REGEX: str | None = None
 FIB_PAYMENT_TIMEOUT_SECONDS = 30.0
 FIB_PAYMENT_RATE_LIMIT_PER_SECOND = 8.0
 PUSH_NOTIFICATION_DEFAULT_CHANNEL_ID = "general"
-# Optional hardcoded fallback when env var is not set.
-FIB_PAYMENT_WEBHOOK_SECRET: str | None = None
 LOGGER = logging.getLogger("uvicorn.error")
 
 
@@ -223,39 +221,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             rate_limit_per_second=DEFAULT_ESIM_ACCESS_RATE_LIMIT_PER_SECOND,
         )
         app.state.fib_payment_api = None
-        fib_webhook_secret = cfg.fib_payment_webhook_secret or FIB_PAYMENT_WEBHOOK_SECRET
         if cfg.fib_payment_client_id and cfg.fib_payment_client_secret:
-            # The webhook secret is OPTIONAL. FIB does not sign its status callbacks, so payment
-            # confirmation is done by polling the FIB status endpoint (create/status/confirm). The
-            # self-managed webhook secret only guards our own /webhook endpoint; when it is absent the
-            # webhook route stays disabled (returns 503) while the rest of the integration is fully active.
+            # Payment confirmation is entirely poll-based. FIB does not sign its status
+            # callbacks, so there was never a way to trust one; the callback registration and
+            # the /webhook route were removed in 2026-08. Confirmation now comes from the
+            # client polling GET /payments/fib/{id}, and — when the app never gets to ask —
+            # from the server-side checkout reconciler in fib_payment_api.
             app.state.fib_payment_api = FIBPaymentAPI(
                 client_id=cfg.fib_payment_client_id,
                 client_secret=cfg.fib_payment_client_secret,
                 base_url=cfg.fib_payment_base_url,
                 timeout=FIB_PAYMENT_TIMEOUT_SECONDS,
                 rate_limit_per_second=FIB_PAYMENT_RATE_LIMIT_PER_SECOND,
-                default_status_callback_url=cfg.fib_payment_status_callback_url,
                 default_redirect_uri=cfg.fib_payment_redirect_uri,
-                webhook_secret=fib_webhook_secret,
-                webhook_allow_plaintext_secret=cfg.fib_webhook_allow_plaintext_secret,
             )
-            if not fib_webhook_secret:
-                LOGGER.info(
-                    "FIB payment integration active (create/status/confirm via polling). "
-                    "FIB_PAYMENT_WEBHOOK_SECRET is not set, so the /webhook endpoint is disabled; "
-                    "payment confirmation relies on polling the FIB status endpoint."
-                )
-            # Audit #6: the callback URL is deployment-specific and no longer has a
-            # hardcoded default. Missing it is a degraded-but-working state (FIB never
-            # calls our webhook; confirmation falls back to status polling), so log an
-            # ERROR instead of crashing the app.
-            if not cfg.fib_payment_status_callback_url:
-                LOGGER.error(
-                    "FIB payments configured but FIB_PAYMENT_STATUS_CALLBACK_URL is not set — "
-                    "webhook confirmation disabled, relying on status polling. Set it to "
-                    "https://<your-host>/api/v1/payments/fib/webhook for this deployment."
-                )
         app.state.push_notification_service = PushNotificationService(
             service_account_file=cfg.firebase_service_account_file,
             service_account_json=cfg.firebase_service_account_json,

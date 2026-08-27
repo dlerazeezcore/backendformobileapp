@@ -1605,6 +1605,11 @@ class SupabaseStore:
         self.session.flush()
         return payment_attempt
 
+    def get_payment_provider_event_by_id(self, event_id: int) -> PaymentProviderEvent | None:
+        return self.session.scalar(
+            select(PaymentProviderEvent).where(PaymentProviderEvent.id == event_id)
+        )
+
     def get_payment_provider_event(
         self,
         *,

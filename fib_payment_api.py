@@ -1,44 +1,34 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import hmac
 import json
 import logging
 import uuid
+from datetime import timedelta
 from time import time
 from typing import Any, Callable
 
 import httpx
-from fastapi import Depends, FastAPI, Header, Request, status
+from fastapi import Depends, FastAPI, Request, status
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from auth import get_token_claims, require_active_subject
-from supabase_store import AdminUser, AppUser, PaymentAttempt, SupabaseStore, parse_provider_datetime
+from supabase_store import (
+    AdminUser,
+    AppUser,
+    PaymentAttempt,
+    PaymentProviderEvent,
+    SupabaseStore,
+    parse_provider_datetime,
+    utcnow,
+)
 
 
 logger = logging.getLogger(__name__)
-
-# One-time migration note (same log-once policy as the eSIM webhook URL-secret
-# note): fires the first time a webhook authenticates via the plaintext
-# X-FIB-WEBHOOK-SECRET header alone, so operators can see whether the HMAC
-# migration (then FIB_WEBHOOK_ALLOW_PLAINTEXT_SECRET=false) is still pending.
-_plaintext_webhook_auth_noted = False
-
-
-def _note_plaintext_webhook_auth_once() -> None:
-    global _plaintext_webhook_auth_noted
-    if _plaintext_webhook_auth_noted:
-        return
-    _plaintext_webhook_auth_noted = True
-    logger.info(
-        "FIB webhook authenticated via plaintext X-FIB-WEBHOOK-SECRET header (no HMAC signature). "
-        "Consider migrating the caller to the HMAC-over-body signature and setting "
-        "FIB_WEBHOOK_ALLOW_PLAINTEXT_SECRET=false."
-    )
 
 
 class FIBPaymentError(Exception):
@@ -90,7 +80,6 @@ class TokenResponse(Model):
 
 class CreatePaymentRequest(Model):
     monetary_value: MonetaryValue = Field(alias="monetaryValue")
-    status_callback_url: str | None = Field(default=None, alias="statusCallbackUrl")
     description: str | None = Field(default=None, max_length=50)
     redirect_uri: str | None = Field(default=None, alias="redirectUri")
     expires_in: str | None = Field(default=None, alias="expiresIn")
@@ -144,13 +133,6 @@ class FIBConfirmRequest(Model):
     transaction_id: str | None = Field(default=None, alias="transactionId")
 
 
-class PaymentWebhookEvent(Model):
-    id: str | None = None
-    payment_id: str | None = Field(default=None, alias="paymentId")
-    transaction_id: str | None = Field(default=None, alias="transactionId")
-    status: str | dict[str, Any] | None = None
-
-
 class AsyncRateLimiter:
     def __init__(self, per_second: float) -> None:
         self.per_second = per_second
@@ -180,18 +162,19 @@ class FIBPaymentAPI:
         base_url: str = "https://fib.prod.fib.iq",
         timeout: float = 30.0,
         rate_limit_per_second: float = 8.0,
-        default_status_callback_url: str | None = None,
         default_redirect_uri: str | None = None,
-        webhook_secret: str | None = None,
-        webhook_allow_plaintext_secret: bool = False,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
-        self.client_id = client_id
-        self.client_secret = client_secret
-        self.default_status_callback_url = default_status_callback_url
+        # Strip the credentials. A stray space around either value is invisible
+        # in a dashboard env-var field but fatal: FIB's Keycloak compares the
+        # raw string and answers `invalid_client`, so EVERY token call fails and
+        # with it checkout create, status polling and recovery — the whole FIB
+        # payment path goes dark while the deployment looks healthy. Production
+        # shipped with a leading space on FIB_PAYMENT_CLIENT_ID for months
+        # (2026-08 incident); this makes the class immune to the next one.
+        self.client_id = (client_id or "").strip()
+        self.client_secret = (client_secret or "").strip()
         self.default_redirect_uri = default_redirect_uri
-        self.webhook_secret = webhook_secret
-        self.webhook_allow_plaintext_secret = webhook_allow_plaintext_secret
         self.rate_limiter = AsyncRateLimiter(rate_limit_per_second)
         self.client = httpx.AsyncClient(
             base_url=base_url.rstrip("/"),
@@ -266,8 +249,6 @@ class FIBPaymentAPI:
 
     async def create_payment(self, payload: CreatePaymentRequest) -> CreatePaymentResponse:
         request_payload = payload.model_dump(by_alias=True, exclude_none=True)
-        if request_payload.get("statusCallbackUrl") is None and self.default_status_callback_url:
-            request_payload["statusCallbackUrl"] = self.default_status_callback_url
         if request_payload.get("redirectUri") is None and self.default_redirect_uri:
             request_payload["redirectUri"] = self.default_redirect_uri
         return await self._request_json(
@@ -488,20 +469,6 @@ def _extract_explicit_event_id(payload: dict[str, Any]) -> str | None:
     return None
 
 
-def _extract_webhook_transaction_id(payload: dict[str, Any]) -> str | None:
-    for key in ("transactionId", "transaction_id", "merchantTransactionId"):
-        value = payload.get(key)
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-    metadata = payload.get("metadata")
-    if isinstance(metadata, dict):
-        for key in ("transactionId", "transaction_id"):
-            value = metadata.get(key)
-            if isinstance(value, str) and value.strip():
-                return value.strip()
-    return None
-
-
 def _extract_paid_at(payload: dict[str, Any]) -> str | None:
     raw_status = payload.get("status")
     if isinstance(raw_status, dict):
@@ -511,14 +478,6 @@ def _extract_paid_at(payload: dict[str, Any]) -> str | None:
     paid_at = payload.get("paidAt") or payload.get("paid_at")
     if isinstance(paid_at, str) and paid_at.strip():
         return paid_at.strip()
-    return None
-
-
-def _extract_webhook_signature(headers: dict[str, str]) -> str | None:
-    for key in ("x-fib-signature", "x-signature", "x-webhook-signature"):
-        value = headers.get(key)
-        if value:
-            return value.strip()
     return None
 
 
@@ -726,10 +685,24 @@ def _upsert_successful_attempt_from_provider_status(
             amount_minor = _as_int(amount_payload.get("amount"), default=amount_minor)
             currency_code = (str(amount_payload.get("currency") or currency_code)).upper()
 
+    # Carry FIB's own paidAt onto the new row. apply_payment_status_transition
+    # is a no-op when the row is already in the target state, so a row CREATED
+    # as paid never receives it afterwards and silently falls back to "now".
+    # That matters: the finalizer's grace window is measured against paid_at, so
+    # a recovered charge would look like it had just happened and wait out
+    # another full window before delivery — the opposite of what a customer
+    # already charged and waiting needs.
+    paid_at = parse_provider_datetime(
+        provider_status.paid_at
+        if isinstance(provider_status, PaymentStatusResponse)
+        else _extract_paid_at(payload)
+    )
+
     row = store.create_payment_attempt(
         transaction_id=transaction_id,
         payment_method="fib",
         provider="fib",
+        paid_at=paid_at,
         provider_payment_id=provider_payment_id,
         provider_reference=_extract_provider_event_id(payload) or _metadata_string(context_payload, ("providerReference",)),
         external_user_ref=_metadata_string(context_payload, ("externalUserRef", "external_user_ref")),
@@ -764,6 +737,211 @@ def _upsert_successful_attempt_from_provider_status(
     )
     db.flush()
     return row
+
+
+# ---------------------------------------------------------------------------
+# Checkout reconciliation — recovery that does NOT depend on the webhook.
+#
+# A `payment_attempts` row with status='paid' is what makes a charge visible to
+# the order/top-up finalizer. Until now only two things ever wrote that row: the
+# FIB webhook, and a client status poll that happened to observe PAID. Both are
+# outside our control, and on 2026-08-25 both missed the same payment — the
+# webhook was rejected (the deployment had no FIB_PAYMENT_WEBHOOK_SECRET, so
+# every callback got 503) and the app's last poll landed two seconds before
+# FIB's status flipped, then stopped when the user left the screen. The customer
+# was charged 1,000 IQD and received nothing, and the finalizer could not help:
+# its candidate query starts from the very row that was never written.
+#
+# This closes that loop from OUR side. Every checkout we create already writes a
+# `checkout_payment:<provider_payment_id>` event carrying the full checkout
+# context (owner, amount, and the app's orderIntent / topupIntent). So we can
+# walk our own checkouts, ask FIB what actually happened to each one, and
+# materialize the paid row ourselves. FIB never has to call us, and the app
+# never has to survive long enough to ask.
+#
+# It is deliberately only a *reconciler*: it writes the payment row and stops.
+# Delivery stays with the existing finalizers, which re-verify against FIB and
+# take a single-use claim before any provider spend — so this cannot
+# double-provision, and it inherits every guard already audited there.
+# ---------------------------------------------------------------------------
+
+# Checkouts older than this are left to manual ops. FIB expires an unpaid
+# checkout within ~15 minutes and eventually 404s old payments entirely, so an
+# unbounded window would just re-ask about long-dead ids on every run.
+DEFAULT_CHECKOUT_RECONCILE_MAX_AGE_SECONDS = 30 * 24 * 60 * 60
+
+# Terminal verdicts stamped onto the checkout event so later runs skip it. A
+# checkout still awaiting payment is never stamped, so it stays eligible until
+# it resolves one way or the other.
+_RECONCILE_TERMINAL_VERDICTS = {"paid", "declined", "not_found"}
+
+# Non-paid states FIB will never move away from — "declined" here is the verdict
+# bucket, not FIB's DECLINED specifically (an expired checkout arrives as
+# DECLINED/PAYMENT_EXPIRATION and is equally final). "refunded" is absent on
+# purpose: a refund only happens after a charge we would already have recorded.
+_TERMINAL_UNPAID_STATUSES = {"failed", "canceled", "expired"}
+
+
+def _reconcile_verdict(event: PaymentProviderEvent) -> str | None:
+    payload = event.raw_payload if isinstance(event.raw_payload, dict) else {}
+    marker = payload.get("reconcile")
+    if not isinstance(marker, dict):
+        return None
+    verdict = marker.get("status")
+    return verdict if isinstance(verdict, str) else None
+
+
+def _stamp_reconcile_verdict(event: PaymentProviderEvent, verdict: str) -> None:
+    """Record what FIB said about this checkout, on the checkout event itself.
+
+    Reassigns `raw_payload` rather than mutating it in place so SQLAlchemy sees
+    the change on a JSON column. The marker is an additive key — every reader of
+    the checkout context looks up named fields, so nothing downstream sees it.
+    """
+    payload = dict(event.raw_payload) if isinstance(event.raw_payload, dict) else {}
+    payload["reconcile"] = {
+        "status": verdict,
+        "checkedAt": utcnow().isoformat(),
+    }
+    event.raw_payload = payload
+
+
+async def reconcile_unrecorded_fib_checkouts(
+    *,
+    fib_provider: Any,
+    db: Session,
+    grace_seconds: int = 300,
+    limit: int = 50,
+    max_age_seconds: int = DEFAULT_CHECKOUT_RECONCILE_MAX_AGE_SECONDS,
+) -> dict[str, Any]:
+    """Ask FIB about every checkout we created but never recorded a payment for,
+    and write the paid row for the ones FIB confirms as PAID.
+
+    This is the webhook-independent half of purchase recovery: it needs nothing
+    from FIB except an answer to a question we ask, and nothing from the app at
+    all. Delivery is left to ``sweep_unprovisioned_fib_orders``.
+
+    Bounded on both ends — checkouts inside ``grace_seconds`` are skipped so a
+    live checkout is never raced, and checkouts older than ``max_age_seconds``
+    are left to manual ops. One unreachable payment never aborts the pass.
+    """
+
+    def _candidates() -> list[tuple[int, str]]:
+        oldest = utcnow() - timedelta(seconds=max(0, max_age_seconds))
+        newest = utcnow() - timedelta(seconds=max(0, grace_seconds))
+        rows = db.scalars(
+            select(PaymentProviderEvent)
+            .where(
+                PaymentProviderEvent.provider == "fib",
+                PaymentProviderEvent.provider_event_id.like("checkout_payment:%"),
+                PaymentProviderEvent.created_at >= oldest,
+                PaymentProviderEvent.created_at <= newest,
+            )
+            .order_by(PaymentProviderEvent.created_at.asc())
+            .limit(max(1, limit))
+        ).all()
+        pending: list[tuple[int, str]] = []
+        store = SupabaseStore(db)
+        for row in rows:
+            if _reconcile_verdict(row) in _RECONCILE_TERMINAL_VERDICTS:
+                continue
+            payment_id = (row.provider_event_id or "").split("checkout_payment:", 1)[-1].strip()
+            if not payment_id:
+                continue
+            # Already recorded — by the webhook, a client poll, or an earlier
+            # pass. Nothing to reconcile.
+            if store.get_payment_attempt_by_provider_payment_id(
+                provider="fib", provider_payment_id=payment_id
+            ) is not None:
+                continue
+            pending.append((row.id, payment_id))
+        db.close()
+        return pending
+
+    candidates = await asyncio.to_thread(_candidates)
+    recovered: list[dict[str, Any]] = []
+    failed: list[dict[str, str]] = []
+    for event_id, payment_id in candidates:
+        verdict = "pending"
+        try:
+            try:
+                provider_status = await fib_provider.get_payment_status(payment_id)
+            except FIBPaymentAPIError as exc:
+                if exc.status_code != 404:
+                    raise
+                # FIB no longer knows this payment (retention). It can never be
+                # resolved now — stop asking.
+                verdict = "not_found"
+                provider_status = None
+
+            def _persist() -> dict[str, Any] | None:
+                store = SupabaseStore(db)
+                event = store.get_payment_provider_event_by_id(event_id)
+                outcome: dict[str, Any] | None = None
+                local_verdict = verdict
+                if provider_status is not None:
+                    normalized = _normalize_payment_status(provider_status.status)
+                    if normalized == "paid":
+                        row = _upsert_successful_attempt_from_provider_status(
+                            db=db,
+                            store=store,
+                            provider_payment_id=payment_id,
+                            provider_status=provider_status,
+                        )
+                        if row is None:
+                            # PAID but unattributable — the checkout context has
+                            # no owner, so we must not invent one. Leave it for
+                            # ops and keep re-checking. This is money taken with
+                            # nobody to deliver to; it must be loud.
+                            local_verdict = "pending"
+                            logger.error(
+                                "fib.checkout_paid_but_unowned payment=%s — FIB confirms this "
+                                "charge but the checkout context names no user; manual review",
+                                payment_id,
+                            )
+                        else:
+                            local_verdict = "paid"
+                            outcome = {
+                                "providerPaymentId": payment_id,
+                                "paymentAttemptId": row.id,
+                                "amountMinor": row.amount_minor,
+                                "currencyCode": row.currency_code,
+                            }
+                            if event is not None:
+                                event.payment_attempt_id = row.id
+                    elif normalized in _TERMINAL_UNPAID_STATUSES:
+                        local_verdict = "declined"
+                    else:
+                        local_verdict = "pending"
+                if event is not None and local_verdict in _RECONCILE_TERMINAL_VERDICTS:
+                    _stamp_reconcile_verdict(event, local_verdict)
+                db.commit()
+                return outcome
+
+            result = await asyncio.to_thread(_persist)
+            if result is not None:
+                recovered.append(result)
+                logger.warning(
+                    "fib.checkout_reconciled_paid payment=%s attempt=%s — charge was "
+                    "confirmed by FIB but never recorded; delivery follows",
+                    payment_id,
+                    result.get("paymentAttemptId"),
+                )
+        except Exception as exc:  # one unreachable payment must not stop the rest
+            logger.warning(
+                "fib.checkout_reconcile_failed payment=%s", payment_id, exc_info=True
+            )
+            failed.append({"providerPaymentId": payment_id, "error": str(exc)})
+            try:
+                db.rollback()
+            except Exception:
+                logger.warning("fib.checkout_reconcile_rollback_failed payment=%s", payment_id)
+            continue
+    return {
+        "scanned": len(candidates),
+        "recovered": recovered,
+        "failed": failed,
+    }
 
 
 def _error_response(
@@ -1023,7 +1201,6 @@ async def _create_checkout_attempt(
         monetaryValue={"amount": str(amount_minor), "currency": currency_code},
         description=description,
         redirectUri=redirect_uri,
-        statusCallbackUrl=_metadata_string(metadata, ("statusCallbackUrl", "status_callback_url")),
     )
 
     provider_response = await provider.create_payment(provider_payload)
@@ -1421,240 +1598,6 @@ def register_fib_payment_routes(
             # handlers instead of being disguised as provider responses.
             return _map_fib_exception(exc)
 
-    @app.post("/api/v1/payments/fib/webhook")
-    async def receive_webhook(
-        request: Request,
-        provider: FIBPaymentAPI = Depends(get_fib_provider),
-        db: Session = Depends(get_db),
-        x_fib_webhook_secret: str | None = Header(default=None, alias="X-FIB-WEBHOOK-SECRET"),
-    ) -> JSONResponse:
-        raw_body = await request.body()
-        signature_valid: bool | None = None
-        # Response-code policy: 202 = accepted (FIB's success ack). We deliberately answer non-2xx for
-        # untrusted/misconfigured calls rather than FIB's documented 202/406/500 — 401 (bad signature),
-        # 503 (no secret configured), 400 (bad JSON), 409 (write conflict) — so forged or misrouted
-        # callbacks are never acknowledged as processed.
-        if not provider.webhook_secret:
-            return _error_response(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                error_code="FIB_WEBHOOK_SECRET_NOT_CONFIGURED",
-                message="FIB webhook secret is not configured on this deployment.",
-            )
-        if provider.webhook_secret:
-            # Replay note (audit M4): the HMAC binds auth to the body, but FIB's
-            # callback payload carries no timestamp/nonce we could bound
-            # freshness on ({"id", "status"} only), so a captured signed body
-            # stays technically replayable. Impact is contained by (a) the
-            # per-(payment, status) idempotency key below and (b) finalization
-            # independently re-polling FIB server-side. Tightening further needs
-            # FIB to add a signed timestamp header — provider-side coordination.
-            expected = hmac.new(provider.webhook_secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
-            signature = _extract_webhook_signature({k.lower(): v for k, v in request.headers.items()})
-            # Plaintext-secret auth is a static bearer value with none of the
-            # body-binding the HMAC gives (audit M5). Secure by default: it is
-            # OFF unless FIB_WEBHOOK_ALLOW_PLAINTEXT_SECRET=true explicitly
-            # re-enables it (matching config.py's default), for deployments
-            # where FIB still calls the webhook with the raw secret.
-            allow_plaintext = bool(getattr(provider, "webhook_allow_plaintext_secret", False))
-            secret_matches = bool(
-                allow_plaintext
-                and x_fib_webhook_secret
-                and hmac.compare_digest(x_fib_webhook_secret, provider.webhook_secret)
-            )
-            signature_matches = bool(signature and hmac.compare_digest(signature, expected))
-            signature_valid = secret_matches or signature_matches
-            if secret_matches and not signature_matches:
-                _note_plaintext_webhook_auth_once()
-            if not signature_valid:
-                return _error_response(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    error_code="INVALID_WEBHOOK_SIGNATURE",
-                    message="Webhook signature validation failed.",
-                )
-
-        try:
-            payload_raw = json.loads(raw_body.decode("utf-8") or "{}")
-        except json.JSONDecodeError:
-            return _error_response(
-                status_code=400,
-                error_code="INVALID_WEBHOOK_PAYLOAD",
-                message="Webhook payload is not valid JSON.",
-            )
-        payload = payload_raw if isinstance(payload_raw, dict) else {"raw": payload_raw}
-
-        provider_payment_id = _extract_provider_payment_id(payload)
-        webhook_transaction_id = _extract_webhook_transaction_id(payload)
-        provider_status = _extract_provider_status(payload)
-        normalized_status = _normalize_payment_status(provider_status)
-        paid_at = parse_provider_datetime(_extract_paid_at(payload))
-        event_type = f"fib.{(provider_status or 'unknown').strip().lower()}"
-        provider_reference_hint = _extract_provider_event_id(payload)
-        # Idempotency key: prefer a dedicated event id. FIB's status callback has none (it sends only
-        # {"id": <paymentId>, "status": ...}), so synthesize a per-(payment, status) key — retries of
-        # the same status dedupe, while a later REFUNDED is still processed (not dropped as a PAID dup).
-        explicit_event_id = _extract_explicit_event_id(payload)
-        if explicit_event_id is not None:
-            provider_event_id: str | None = explicit_event_id
-        elif provider_payment_id:
-            provider_event_id = f"{provider_payment_id}:{normalized_status}"
-        else:
-            provider_event_id = None
-
-        store = SupabaseStore(db)
-
-        def _process_webhook() -> JSONResponse:
-            event = None
-            if provider_event_id:
-                existing_event = store.get_payment_provider_event(provider="fib", provider_event_id=provider_event_id)
-                if existing_event is not None and existing_event.processed:
-                    return JSONResponse(
-                        status_code=202,
-                        content={
-                            "success": True,
-                            "status": "accepted",
-                            "duplicateEvent": True,
-                            "eventId": existing_event.id,
-                            "paymentAttemptId": existing_event.payment_attempt_id,
-                        },
-                    )
-                if existing_event is not None:
-                    event = existing_event
-                else:
-                    event = store.create_payment_provider_event(
-                        provider="fib",
-                        event_type=event_type,
-                        provider_event_id=provider_event_id,
-                        signature_valid=signature_valid,
-                        raw_payload=payload,
-                        processed=False,
-                    )
-            if event is None:
-                event = store.create_payment_provider_event(
-                    provider="fib",
-                    event_type=event_type,
-                    provider_event_id=provider_event_id,
-                    signature_valid=signature_valid,
-                    raw_payload=payload,
-                    processed=False,
-                )
-
-            row: PaymentAttempt | None = None
-            if provider_payment_id:
-                row = store.get_payment_attempt_by_provider_payment_id(
-                    provider="fib",
-                    provider_payment_id=provider_payment_id,
-                    for_update=True,
-                )
-            if row is None and webhook_transaction_id:
-                row = store.get_payment_attempt_by_transaction_id(webhook_transaction_id, for_update=True)
-
-            transition_applied = False
-            if row is not None and provider_payment_id:
-                store.update_payment_attempt(
-                    row,
-                    provider="fib",
-                    provider_payment_id=provider_payment_id,
-                    provider_reference=provider_reference_hint,
-                    provider_response={
-                        "providerStatus": provider_status,
-                        "webhookPayload": payload,
-                        "providerRefs": {
-                            "providerPaymentId": provider_payment_id,
-                            "providerEventId": provider_event_id,
-                        },
-                    },
-                )
-                if normalized_status in PERSISTED_PAYMENT_STATUSES:
-                    transition_applied = store.apply_payment_status_transition(
-                        row,
-                        new_status=normalized_status,
-                        paid_at=paid_at,
-                    )
-                    processing_error = None
-                else:
-                    transition_applied = False
-                    processing_error = "Ignored non-success payment status for success-only payment_attempts policy."
-                store.mark_payment_provider_event_processed(
-                    event,
-                    processed=True,
-                    payment_attempt_id=row.id,
-                    processing_error=processing_error,
-                )
-            elif provider_payment_id:
-                resolved_row = _upsert_successful_attempt_from_provider_status(
-                    db=db,
-                    store=store,
-                    provider_payment_id=provider_payment_id,
-                    provider_status=payload,
-                    transaction_id_hint=webhook_transaction_id,
-                )
-                if resolved_row is not None:
-                    row = resolved_row
-                    transition_applied = True
-                    store.mark_payment_provider_event_processed(
-                        event,
-                        processed=True,
-                        payment_attempt_id=resolved_row.id,
-                    )
-                else:
-                    store.mark_payment_provider_event_processed(
-                        event,
-                        processed=True,
-                        processing_error=(
-                            "Payment attempt not persisted because status is non-successful "
-                            "or owner context could not be resolved."
-                        ),
-                    )
-            else:
-                store.mark_payment_provider_event_processed(
-                    event,
-                    processed=False,
-                    processing_error="Webhook payload is missing provider payment identifier.",
-                )
-
-            try:
-                db.commit()
-            except IntegrityError:
-                db.rollback()
-                # The rollback discarded everything this handler wrote (status
-                # transition + event bookkeeping). Ack 202 only if the intended
-                # terminal status is what actually persisted (a concurrent
-                # processor may have applied it); otherwise answer 409 so FIB
-                # retries and the event is reprocessed.
-                row = None
-                if provider_payment_id:
-                    row = store.get_payment_attempt_by_provider_payment_id(
-                        provider="fib",
-                        provider_payment_id=provider_payment_id,
-                    )
-                if row is None and webhook_transaction_id:
-                    row = store.get_payment_attempt_by_transaction_id(webhook_transaction_id)
-                intended_transition = normalized_status in PERSISTED_PAYMENT_STATUSES
-                if row is None or (intended_transition and row.status != normalized_status):
-                    return _error_response(
-                        status_code=409,
-                        error_code="PAYMENT_UPDATE_CONFLICT",
-                        message="Payment update conflicted with concurrent operation.",
-                    )
-                transition_applied = intended_transition
-                event = None  # the event row was rolled back with the transaction
-
-            return JSONResponse(
-                status_code=202,
-                content={
-                    "success": True,
-                    "status": "accepted",
-                    "eventId": event.id if event is not None else None,
-                    "paymentAttemptId": row.id if row is not None else None,
-                    "paymentId": row.provider_payment_id if row else provider_payment_id,
-                    "transactionId": row.transaction_id if row else None,
-                    "normalizedStatus": row.status if row else normalized_status,
-                    "transitionApplied": transition_applied,
-                },
-            )
-
-        return await asyncio.to_thread(_process_webhook)
-
     # Backward-compatible aliases for already deployed frontend/mobile builds.
     @app.post("/api/v1/fib-payments/payments", status_code=201)
     async def create_payment_legacy(
@@ -1692,19 +1635,3 @@ def register_fib_payment_routes(
         await provider.refund_payment(payment_id)
         return Response(status_code=202)
 
-    @app.post("/api/v1/fib-payments/webhooks/events")
-    async def receive_webhook_legacy(
-        payload: PaymentWebhookEvent,
-        request: Request,
-        provider: FIBPaymentAPI = Depends(get_fib_provider),
-        db: Session = Depends(get_db),
-        x_fib_webhook_secret: str | None = Header(default=None, alias="X-FIB-WEBHOOK-SECRET"),
-    ) -> JSONResponse:
-        # Re-route to canonical webhook by preserving request body shape.
-        _ = payload
-        return await receive_webhook(
-            request=request,
-            provider=provider,
-            db=db,
-            x_fib_webhook_secret=x_fib_webhook_secret,
-        )

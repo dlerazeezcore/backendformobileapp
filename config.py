@@ -81,25 +81,14 @@ class Settings(BaseSettings):
     esim_access_webhook_secret: str | None = Field(default=None, alias="ESIM_ACCESS_WEBHOOK_SECRET")
     fib_payment_client_id: str | None = Field(default=None, alias="FIB_PAYMENT_CLIENT_ID")
     fib_payment_client_secret: str | None = Field(default=None, alias="FIB_PAYMENT_CLIENT_SECRET")
-    fib_payment_webhook_secret: str | None = Field(default=None, alias="FIB_PAYMENT_WEBHOOK_SECRET")
-    # Accept the raw secret echoed in X-FIB-WEBHOOK-SECRET as webhook auth.
-    # Default False → the webhook accepts ONLY the HMAC-over-body signature (which
-    # binds auth to the payload) and rejects the static, replayable plaintext
-    # bearer. Set FIB_WEBHOOK_ALLOW_PLAINTEXT_SECRET=true to re-enable the
-    # plaintext path if FIB still calls the webhook with the raw secret.
-    # NOTE: this ONLY governs webhook-callback auth. FIB payment create + confirm
-    # run via server-side polling and are UNAFFECTED by this flag.
-    fib_webhook_allow_plaintext_secret: bool = Field(
-        default=False, alias="FIB_WEBHOOK_ALLOW_PLAINTEXT_SECRET"
-    )
+    # NOTE: FIB payments are confirmed by POLLING, never by callback. FIB does not
+    # sign its status callbacks, so a callback could never be trusted; the webhook
+    # route, its secret, and the statusCallbackUrl we used to register were all
+    # removed in 2026-08. Confirmation is the client polling
+    # GET /payments/fib/{id} plus the server-side checkout reconciler. Any
+    # FIB_PAYMENT_WEBHOOK_SECRET / FIB_PAYMENT_STATUS_CALLBACK_URL still set in a
+    # deployment env is ignored (model_config uses extra="ignore").
     fib_payment_base_url: str = Field(default=DEFAULT_FIB_PAYMENT_BASE_URL, alias="FIB_PAYMENT_BASE_URL")
-    # Deployment-specific webhook URL FIB calls back with payment status. No
-    # hardcoded default (audit #6) — set FIB_PAYMENT_STATUS_CALLBACK_URL per
-    # deployment. When unset, payment creation omits statusCallbackUrl and
-    # confirmation relies on server-side status polling (startup logs an ERROR).
-    fib_payment_status_callback_url: str | None = Field(
-        default=None, alias="FIB_PAYMENT_STATUS_CALLBACK_URL"
-    )
     fib_payment_redirect_uri: str = Field(default=DEFAULT_FIB_PAYMENT_REDIRECT_URI, alias="FIB_PAYMENT_REDIRECT_URI")
     firebase_service_account_file: str | None = Field(default=None, alias="FIREBASE_SERVICE_ACCOUNT_FILE")
     firebase_service_account_json: str | None = Field(default=None, alias="FIREBASE_SERVICE_ACCOUNT_JSON")

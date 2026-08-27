@@ -24,7 +24,7 @@ from sqlalchemy.orm import Session, selectinload
 
 from auth import get_token_claims, require_active_subject
 from config import get_settings, read_bool_env as _read_bool_env, read_float_env, read_int_env
-from supabase_store import APP_TIMEZONE, AdminUser, AppUser, CustomerOrder, ESimProfile, OrderItem, PaymentAttempt, ProfileInventoryRow, SupabaseStore, utcnow
+from supabase_store import APP_TIMEZONE, AdminUser, AppUser, CustomerOrder, ESimProfile, OrderItem, PaymentAttempt, ProfileInventoryRow, SupabaseStore, parse_provider_datetime, utcnow
 from users import UserPayload
 
 LOGGER = logging.getLogger("uvicorn.error")
@@ -616,6 +616,11 @@ def _serialize_profile(row: ESimProfile | ProfileInventoryRow, *, now: datetime)
         "id": row.id,
         "userId": row.user_id,
         "user_id": row.user_id,
+        # The order line this eSIM came from. /orders/managed returns the same
+        # id, which is what lets checkout land the buyer on the profile they
+        # just paid for instead of a list they have to search.
+        "orderItemId": row.order_item_id,
+        "order_item_id": row.order_item_id,
         "providerOrderNo": provider_order_no,
         "provider_order_no": provider_order_no,
         "esimTranNo": row.esim_tran_no,
@@ -1552,12 +1557,29 @@ def _resolve_or_create_payment_for_managed_order(
     return attempt
 
 
+class LiveOrderClaimError(Exception):
+    """Someone else is mid-provision on this payment, with the same order id.
+
+    Only the finalizer raises this (``yield_to_live_claim=True``). The client
+    path must NOT: a user retrying their own checkout after a failure is a
+    legitimate idempotent resubmit, and `_release_order_claim` frees the claim
+    on provider failure precisely so that retry works.
+    """
+
+
+# How long a claim is treated as live. A process that dies between claiming and
+# provisioning would otherwise wedge the payment forever; past this the
+# finalizer stops yielding and retries it.
+STALE_ORDER_CLAIM_SECONDS = 15 * 60
+
+
 async def _verify_fib_payment_for_managed_order(
     *,
     fib_provider: Any,
     db: Session,
     payload: ManagedOrderPayload,
     auth_user_id: str,
+    yield_to_live_claim: bool = False,
 ) -> tuple[str, Any]:
     """Re-verify a client-claimed FIB payment against the provider BEFORE the
     managed order is provisioned (SEC-1), and confirm the paid amount matches the
@@ -1566,6 +1588,15 @@ async def _verify_fib_payment_for_managed_order(
     Returns ``(attempt_id, provider_status)``. Raises ``HTTPException`` on any
     failure so ``order_profiles`` (real provider spend) is never reached for an
     unpaid, forged, mis-priced, or replayed payment.
+
+    ``yield_to_live_claim`` closes a double-spend window between the live client
+    and the finalizer. The replay guard treats a claim bearing YOUR OWN order id
+    as "free to claim" — correct for a user retrying, but it means the client
+    and the finalizer, which deliberately share one order id, both sail through
+    and both reach ``order_profiles``. Nothing downstream catches that in time:
+    our unique constraint on ``order_items.provider_transaction_id`` only fires
+    after the provider has already been billed. The finalizer therefore backs
+    off a claim that is still live and picks the payment up next cycle.
     """
     # Imported lazily so the loyalty path never couples to the FIB module and to
     # avoid an import cycle at module load.
@@ -1689,6 +1720,22 @@ async def _verify_fib_payment_for_managed_order(
         )
         if not already_bound:
             meta = dict(attempt.metadata_payload or {})
+            # Same-id claim held by someone still working: the guard above waves
+            # it through as an idempotent resubmit, which is right for a user
+            # retrying but wrong for the finalizer stepping onto a live
+            # checkout. Yield inside the lock, before any provider spend.
+            if yield_to_live_claim:
+                existing = meta.get("orderClaim") or {}
+                claimed_at = parse_provider_datetime(existing.get("claimedAt"))
+                if claimed_at is not None:
+                    reference = (
+                        claimed_at
+                        if claimed_at.tzinfo is not None
+                        else claimed_at.replace(tzinfo=APP_TIMEZONE)
+                    )
+                    if utcnow() - reference < timedelta(seconds=STALE_ORDER_CLAIM_SECONDS):
+                        db.rollback()
+                        raise LiveOrderClaimError(payload.provider_request.transaction_id)
             meta["orderClaim"] = {
                 "transactionId": payload.provider_request.transaction_id,
                 "claimedAt": utcnow().isoformat(),
@@ -1918,13 +1965,22 @@ async def finalize_paid_fib_order(
     order_transaction_id = payload.provider_request.transaction_id
 
     # The same gate the client path uses: re-verify against FIB, match the
-    # server-recomputed total, confirm ownership, then claim the payment.
-    verified_attempt_id, verified_fib_status = await _verify_fib_payment_for_managed_order(
-        fib_provider=fib_provider,
-        db=db,
-        payload=payload,
-        auth_user_id=auth_user_id,
-    )
+    # server-recomputed total, confirm ownership, then claim the payment. Unlike
+    # the client, we yield to a claim someone else is already working — see
+    # LiveOrderClaimError.
+    try:
+        verified_attempt_id, verified_fib_status = await _verify_fib_payment_for_managed_order(
+            fib_provider=fib_provider,
+            db=db,
+            payload=payload,
+            auth_user_id=auth_user_id,
+            yield_to_live_claim=True,
+        )
+    except LiveOrderClaimError:
+        LOGGER.info(
+            "purchase.finalize_deferred_live_claim order_txn=%s", order_transaction_id
+        )
+        return None
 
     try:
         provider_response = await esim_provider.order_profiles(payload.provider_request)
@@ -2162,15 +2218,23 @@ async def finalize_paid_fib_topup(
         return None
 
     # The same gate the client path uses: re-verify against FIB at the
-    # server-recomputed total, confirm ownership, then claim the payment.
-    verified_attempt_id = await _verify_fib_payment_for_managed_topup(
-        fib_provider=fib_provider,
-        db=db,
-        provider_payment_id=provider_payment_id,
-        auth_user_id=auth_user_id,
-        expected_total_minor=expected_total_minor,
-        topup_transaction_id=topup_transaction_id,
-    )
+    # server-recomputed total, confirm ownership, then claim the payment. Unlike
+    # the client, we yield to a claim someone else is already working.
+    try:
+        verified_attempt_id = await _verify_fib_payment_for_managed_topup(
+            fib_provider=fib_provider,
+            db=db,
+            provider_payment_id=provider_payment_id,
+            auth_user_id=auth_user_id,
+            expected_total_minor=expected_total_minor,
+            topup_transaction_id=topup_transaction_id,
+            yield_to_live_claim=True,
+        )
+    except LiveOrderClaimError:
+        LOGGER.info(
+            "purchase.finalize_topup_deferred_live_claim topup_txn=%s", topup_transaction_id
+        )
+        return None
 
     try:
         provider_response = await esim_provider.top_up(topup_request)
@@ -2230,6 +2294,7 @@ async def sweep_unprovisioned_fib_orders(
     db: Session,
     grace_seconds: int = DEFAULT_ORDER_FINALIZE_GRACE_SECONDS,
     limit: int = 50,
+    reconcile: bool = True,
 ) -> dict[str, Any]:
     """Recover every paid-but-undelivered FIB purchase past the grace window —
     both eSIM orders and top-ups (a top-up is "buying again", and abandons the
@@ -2241,7 +2306,36 @@ async def sweep_unprovisioned_fib_orders(
 
     The time filter is applied per-attempt in the finalizers rather than in SQL,
     so the query stays free of timezone-awareness mismatches between the DB
-    column and utcnow(). One bad payment never aborts the sweep."""
+    column and utcnow(). One bad payment never aborts the sweep.
+
+    Runs a checkout reconciliation FIRST (``reconcile=False`` opts out). The
+    candidate query below can only see charges that reached ``payment_attempts``
+    as paid, and both writers of that row are outside our control — the FIB
+    webhook and a client status poll. When both miss, the charge is invisible
+    here and the customer stays charged with nothing delivered (2026-08-25). The
+    reconciler walks OUR checkout records, asks FIB about each, and writes the
+    missing rows, so this sweep sees them on the same pass."""
+
+    reconciled: dict[str, Any] | None = None
+    if reconcile:
+        # Local import: recovery is the only coupling between these two domains,
+        # and importing at module scope would make it circular.
+        from fib_payment_api import reconcile_unrecorded_fib_checkouts
+
+        try:
+            reconciled = await reconcile_unrecorded_fib_checkouts(
+                fib_provider=fib_provider,
+                db=db,
+                grace_seconds=grace_seconds,
+                limit=limit,
+            )
+        except Exception as exc:  # never let reconciliation block delivery
+            LOGGER.warning("purchase.checkout_reconcile_failed", exc_info=True)
+            reconciled = {"scanned": 0, "recovered": [], "failed": [{"error": str(exc)}]}
+            try:
+                db.rollback()
+            except Exception:
+                LOGGER.warning("purchase.checkout_reconcile_rollback_failed")
 
     def _candidates() -> list[str]:
         rows = db.scalars(
@@ -2306,11 +2400,14 @@ async def sweep_unprovisioned_fib_orders(
             except Exception:
                 LOGGER.warning("purchase.finalize_rollback_failed attempt=%s", candidate_id)
             continue
-    return {
+    result: dict[str, Any] = {
         "scanned": len(candidate_ids),
         "finalized": finalized,
         "failed": failed,
     }
+    if reconciled is not None:
+        result["reconciled"] = reconciled
+    return result
 
 
 def _ensure_attempt_free_for_topup(attempt: Any, topup_transaction_id: str) -> None:
@@ -2364,6 +2461,7 @@ async def _verify_fib_payment_for_managed_topup(
     auth_user_id: str,
     expected_total_minor: int,
     topup_transaction_id: str,
+    yield_to_live_claim: bool = False,
 ) -> str:
     """Server-side FIB verification for a managed top-up (BE-3), mirroring
     _verify_fib_payment_for_managed_order: the payment must exist, belong to
@@ -2453,6 +2551,22 @@ async def _verify_fib_payment_for_managed_topup(
             )
         _ensure_attempt_free_for_topup(attempt, topup_transaction_id)
         meta = dict(attempt.metadata_payload or {})
+        # Mirror of the order path: a topupClaim carrying OUR OWN id passes the
+        # guard above as an idempotent resubmit, so the finalizer would step
+        # onto a live client and both would bill the provider. Yield inside the
+        # lock; next cycle picks it up.
+        if yield_to_live_claim:
+            existing = meta.get("topupClaim") or {}
+            claimed_at = parse_provider_datetime(existing.get("claimedAt"))
+            if claimed_at is not None:
+                reference = (
+                    claimed_at
+                    if claimed_at.tzinfo is not None
+                    else claimed_at.replace(tzinfo=APP_TIMEZONE)
+                )
+                if utcnow() - reference < timedelta(seconds=STALE_ORDER_CLAIM_SECONDS):
+                    db.rollback()
+                    raise LiveOrderClaimError(topup_transaction_id)
         meta["topupClaim"] = {
             "transactionId": topup_transaction_id,
             "claimedAt": utcnow().isoformat(),
