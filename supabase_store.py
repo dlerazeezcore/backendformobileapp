@@ -2545,7 +2545,8 @@ class SupabaseStore:
     def save_managed_order(
         self,
         *,
-        user_data: dict[str, Any],
+        user_data: dict[str, Any] | None = None,
+        user_id: str | None = None,
         platform_code: str,
         platform_name: str | None,
         order_request: dict[str, Any],
@@ -2563,9 +2564,24 @@ class SupabaseStore:
         payment_method: str | None = None,
         payment_provider: str | None = None,
         custom_fields: dict[str, Any] | None = None,
+        event_actor_type: str = "user",
+        event_actor_phone: str | None = None,
+        event_source: str = "internal_api",
         auto_commit: bool = True,
     ) -> tuple[CustomerOrder, OrderItem]:
-        user = self.ensure_user(**user_data)
+        # Prefer an explicit owner id. ensure_user is a FULL-ROW UPSERT keyed by
+        # phone — it reassigns status/is_loyalty/notes/blocked_at/deleted_at/
+        # last_login_at from its kwargs, nulling anything the caller's snapshot
+        # omits. Booking an order must never rewrite the customer's account, and
+        # on the admin-assigned path the caller is not the owner at all, so the
+        # phone lookup would attribute the order to the wrong person.
+        user = self.session.get(AppUser, user_id) if user_id else None
+        if user_id and user is None:
+            raise ValueError(f"Unknown order owner {user_id!r}")
+        if user is None:
+            if not user_data:
+                raise ValueError("save_managed_order requires either user_id or user_data")
+            user = self.ensure_user(**user_data)
         _ = platform_name
         provider_obj = provider_response.get("obj") or {}
         package_info = (order_request.get("packageInfoList") or [{}])[0]
@@ -2748,9 +2764,11 @@ class SupabaseStore:
             profile=None,
             service_type="esim",
             event_type="BOOKED",
-            source="internal_api",
-            actor_type="user",
-            actor_phone=user.phone,
+            source=event_source,
+            # Who PLACED the order, which is not always who owns it — an
+            # admin-assigned order is booked by the admin for the customer.
+            actor_type=event_actor_type,
+            actor_phone=event_actor_phone or user.phone,
             platform_code=platform_code,
             status_before=None,
             status_after="BOOKED",

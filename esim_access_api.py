@@ -1375,6 +1375,12 @@ class MyProfileActionPayload(BaseModel):
 class ManagedOrderPayload(BaseModel):
     provider_request: OrderProfilesRequest = Field(alias="providerRequest")
     user: UserPayload
+    # Admin-assigned ("concierge") orders: an admin buys on a customer's behalf
+    # and the order is attributed to THIS user, not to the caller. Ignored (and
+    # rejected if it names anyone else) on an app-user token. When set by an
+    # admin it is the ONLY source of truth for ownership — `user` above is not
+    # consulted, so a mismatched phone can never redirect the order.
+    target_user_id: str | None = Field(default=None, alias="targetUserId")
     platform_code: str = Field(alias="platformCode")
     platform_name: str | None = Field(default=None, alias="platformName")
     currency_code: str | None = Field(default=None, alias="currencyCode")
@@ -1461,6 +1467,35 @@ def _resolve_payment_method_provider(payload: ManagedOrderPayload) -> tuple[str 
     if normalized_method and normalized_provider is None:
         normalized_provider = "internal_loyalty" if normalized_method == "loyalty" else normalized_method
     return normalized_method, normalized_provider
+
+
+# Provenance keys the SERVER owns on a managed order. `customFields` is
+# client-supplied and merged straight onto the order item, so a normal user
+# could otherwise POST `assignmentSource: "admin_assign"` and forge the audit
+# trail. Strip them from every inbound payload; only the admin branch writes
+# them back. (The lifecycle event is the tamper-proof record either way.)
+_RESERVED_PROVENANCE_KEYS = ("assignmentSource", "assignedByAdminId", "assignedByAdminPhone")
+
+
+def _strip_reserved_provenance(custom_fields: dict[str, Any] | None) -> dict[str, Any]:
+    fields = dict(custom_fields or {})
+    for key in _RESERVED_PROVENANCE_KEYS:
+        fields.pop(key, None)
+    return fields
+
+
+def _assert_admin_permission(row: AdminUser, flag: str) -> None:
+    """SEC-3: granular admin permission check. ``owner``/``super_admin`` bypass
+    the flags; every other admin needs the specific column. Shared by the
+    `_require_permission` dependency and by routes that resolve their actor
+    manually (create_managed_order) and so cannot use `Depends`."""
+    if (row.role or "").strip().lower() in {"super_admin", "owner"}:
+        return
+    if not getattr(row, flag, False):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Admin permission '{flag}' is required.",
+        )
 
 
 def _resolve_or_create_payment_for_managed_order(
@@ -2014,6 +2049,9 @@ async def finalize_paid_fib_order(
         store = SupabaseStore(db)
         try:
             customer_order, order_item = store.save_managed_order(
+                # Own by id so replaying a deferred FIB purchase cannot rewrite
+                # the customer's account row (ensure_user is a full-row upsert).
+                user_id=auth_user_id,
                 user_data=user_snapshot,
                 platform_code=payload.platform_code,
                 platform_name=payload.platform_name,
@@ -2755,13 +2793,7 @@ def register_esim_access_routes(
         ) -> AdminUser:
             row = require_active_subject(db, claims=claims, subject_type="admin")
             assert isinstance(row, AdminUser)
-            if (row.role or "").strip().lower() in {"super_admin", "owner"}:
-                return row
-            if not getattr(row, flag, False):
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail=f"Admin permission '{flag}' is required.",
-                )
+            _assert_admin_permission(row, flag)
             return row
 
         return _dep
@@ -3101,42 +3133,103 @@ def register_esim_access_routes(
         request: Request,
         provider: ESimAccessAPI = Depends(get_provider),
         db: Session = Depends(get_db),
-        claims: dict[str, Any] = Depends(get_token_claims),
+        actor: AppUser | AdminUser = Depends(_require_active_actor),
     ) -> dict[str, Any]:
         # Synchronous auth + snapshot + session release: offload to a worker
         # thread so the blocking DB read does not run on the event loop.
-        def _prepare_managed_order() -> tuple[dict[str, Any], str, str]:
-            auth_user = require_active_subject(db, claims=claims, subject_type="user")
-            assert isinstance(auth_user, AppUser)
-            # Loyalty is a comped payment method reserved for loyalty (VIP/staff)
-            # accounts. Enforce server-side — the UI hides it for normal users, but
-            # we must not rely on the client. Reject BEFORE the provider order call
-            # so a tampered request can never spend provider credit for free.
-            requested_method, _ = _resolve_payment_method_provider(payload)
-            if requested_method == "loyalty" and not bool(auth_user.is_loyalty):
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Loyalty checkout is not available for this account.",
-                )
-            # Snapshot the user fields we'll need AFTER detaching the session,
-            # then release the DB pool slot before the slow provider call. With
-            # the default pool size of 8 and 4 overflow, holding sessions across
-            # a 2-5 s provider round-trip drains capacity fast — every other
+        #
+        # Returns (order_owner_id, actor_phone, assigning_admin_id). The OWNER is
+        # who the eSIM belongs to; the ACTOR is who placed it. They differ only on
+        # the admin concierge path, where an admin buys for a registered customer.
+        def _prepare_managed_order() -> tuple[str, str, str | None]:
+            if isinstance(actor, AdminUser):
+                # Concierge sale: an admin buys on a registered customer's behalf
+                # and the order is attributed to the customer. Same support-action
+                # precedent as top_up_managed, but gated on can_manage_orders.
+                _assert_admin_permission(actor, "can_manage_orders")
+                requested_target = (payload.target_user_id or "").strip()
+                if not requested_target:
+                    raise HTTPException(
+                        status_code=422,
+                        detail="targetUserId is required when an admin places an order.",
+                    )
+                # targetUserId is the ONLY source of truth for ownership. We
+                # deliberately ignore payload.user here: save_managed_order's
+                # normal path resolves the buyer by PHONE, so honouring a
+                # client-supplied phone alongside an id could silently land the
+                # order on a different customer.
+                target = db.get(AppUser, requested_target)
+                if target is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail="Target user not found.",
+                    )
+                if (target.status or "").strip().lower() != "active" or target.deleted_at is not None:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="Target account is not active.",
+                    )
+                # Force the comp. The ADMIN is comping it, so the customer needs
+                # no is_loyalty flag of their own — and pinning the method here
+                # makes the FIB branch unreachable, so an admin can never book
+                # against a customer's card by passing paymentMethod: "fib".
+                # Written onto the payload itself so every downstream
+                # re-resolution (notably _resolve_or_create_payment_for_managed_order)
+                # agrees with us.
+                payload.payment_method = "loyalty"
+                payload.payment_provider = "internal_loyalty"
+                custom_fields = _strip_reserved_provenance(payload.custom_fields)
+                for override in ("paymentMethod", "payment_method", "paymentProvider", "payment_provider"):
+                    custom_fields.pop(override, None)
+                payload.custom_fields = {
+                    **custom_fields,
+                    "assignmentSource": "admin_assign",
+                    "assignedByAdminId": actor.id,
+                    "assignedByAdminPhone": actor.phone,
+                }
+                owner_user_id = target.id
+                assigning_admin_id: str | None = actor.id
+            else:
+                assert isinstance(actor, AppUser)
+                # An app user may name themselves, but never anyone else.
+                # Mirrors _resolve_target_user_id.
+                if payload.target_user_id and payload.target_user_id.strip() != actor.id:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="User token cannot order for another user.",
+                    )
+                # Loyalty is a comped payment method reserved for loyalty (VIP/staff)
+                # accounts. Enforce server-side — the UI hides it for normal users, but
+                # we must not rely on the client. Reject BEFORE the provider order call
+                # so a tampered request can never spend provider credit for free.
+                requested_method, _ = _resolve_payment_method_provider(payload)
+                if requested_method == "loyalty" and not bool(actor.is_loyalty):
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="Loyalty checkout is not available for this account.",
+                    )
+                # Provenance is server-owned: a normal user must not be able to
+                # forge "an admin assigned this to me".
+                payload.custom_fields = _strip_reserved_provenance(payload.custom_fields)
+                owner_user_id = actor.id
+                assigning_admin_id = None
+            actor_phone = actor.phone
+            # Release the DB pool slot before the slow provider call. With the
+            # default pool size of 8 and 4 overflow, holding sessions across a
+            # 2-5 s provider round-trip drains capacity fast — every other
             # request blocks on pool checkout. Reopen lazily for the write.
-            user_snapshot = {
-                "phone": auth_user.phone,
-                "name": auth_user.name,
-                "email": auth_user.email,
-                "status": auth_user.status,
-                "is_loyalty": auth_user.is_loyalty,
-                "notes": auth_user.notes,
-            }
-            auth_user_phone = auth_user.phone
-            auth_user_id = auth_user.id
+            #
+            # Carry only plain scalars across this boundary: every ORM object
+            # loaded above is DETACHED once the session closes, so the persist
+            # step re-loads the owner by id instead of receiving a stale row.
             db.close()
-            return user_snapshot, auth_user_phone, auth_user_id
+            return owner_user_id, actor_phone, assigning_admin_id
 
-        user_snapshot, auth_user_phone, auth_user_id = await asyncio.to_thread(_prepare_managed_order)
+        owner_user_id, actor_phone, assigning_admin_id = await asyncio.to_thread(_prepare_managed_order)
+        is_admin_assign = assigning_admin_id is not None
+        # The FIB attempt is bound to whoever the order belongs to. On the admin
+        # path the method is pinned to loyalty above, so that branch is dead.
+        auth_user_id = owner_user_id
         resolved_payment_method, resolved_payment_provider = _resolve_payment_method_provider(payload)
 
         # SECURITY (SEC-1/SEC-2): never spend provider credit on client say-so.
@@ -3217,7 +3310,15 @@ def register_esim_access_routes(
             store = SupabaseStore(db)
             try:
                 customer_order, order_item = store.save_managed_order(
-                    user_data=user_snapshot,
+                    # Own the order by id, not by the phone in payload.user —
+                    # see _prepare_managed_order. This also stops ensure_user
+                    # from rewriting the customer's account row on every order.
+                    user_id=owner_user_id,
+                    # The lifecycle row records who PLACED it: the admin on a
+                    # concierge sale, the customer on a normal checkout.
+                    event_actor_type="admin" if is_admin_assign else "user",
+                    event_actor_phone=actor_phone,
+                    event_source="admin_assign" if is_admin_assign else "internal_api",
                     platform_code=payload.platform_code,
                     platform_name=payload.platform_name,
                     order_request=provider_request_payload,
@@ -3291,6 +3392,32 @@ def register_esim_access_routes(
                     order_item.payment_provider = payment_attempt.provider
                     customer_order.payment_method = payment_attempt.payment_method
                     customer_order.payment_provider = payment_attempt.provider
+                if is_admin_assign:
+                    # Explicit, server-written provenance. customFields carries
+                    # the same facts for convenience, but only this row is
+                    # tamper-proof — it surfaces in /api/v1/admin/lifecycle-events.
+                    store.add_event(
+                        customer_order=customer_order,
+                        order_item=order_item,
+                        profile=None,
+                        service_type="esim",
+                        event_type="order.admin_assigned",
+                        source="admin_assign",
+                        actor_type="admin",
+                        actor_phone=actor_phone,
+                        platform_code=payload.platform_code,
+                        status_before=None,
+                        status_after=order_item.item_status,
+                        note="eSIM purchased by an admin and assigned to the customer",
+                        payload={
+                            "targetUserId": owner_user_id,
+                            "assignedByAdminId": assigning_admin_id,
+                            "assignedByAdminPhone": actor_phone,
+                            "packageCode": payload.package_code,
+                            "salePriceMinor": order_item.sale_price_minor,
+                            "currencyCode": customer_order.currency_code,
+                        },
+                    )
                 db.commit()
             except Exception:
                 db.rollback()
@@ -3333,7 +3460,7 @@ def register_esim_access_routes(
                             provider_sync_response.model_dump(by_alias=True, exclude_none=True),
                             platform_code=payload.platform_code,
                             platform_name=payload.platform_name,
-                            actor_phone=auth_user_phone,
+                            actor_phone=actor_phone,
                         )
                         synced_count = len(synced)
                         # Refetch from a fresh session — the original order_item
