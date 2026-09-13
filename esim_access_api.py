@@ -386,6 +386,44 @@ def _apply_sale_prices(db: Session, payload: dict[str, Any]) -> None:
                 it["salePriceMinor"] = sale
 
 
+# ─── Store location aliases (Popular tab) ─────────────────────────────────────
+# Alias code → the provider region it stands for.
+#
+# Released apps (iOS/Android 1.1.8) open EVERY Popular row as a country page,
+# and that page keeps only packages whose `location` is exactly the row's code.
+# A real region row (e.g. EU-31) would therefore show no plans at all. A Popular
+# row with an alias code instead queries the region here and gets each package's
+# `location` relabelled to the alias, so those builds list the region's plans.
+# The Regions tab still queries the real region code and is untouched.
+#
+# Keep aliases 2 letters (the current admin Featured screen only accepts 2), and
+# never add a country-scoped pricing/discount rule for an alias: checkout quotes
+# with the app's countryCode (the alias) while the catalog quotes from the
+# provider's coverage, and they only agree while no rule targets the alias.
+STORE_LOCATION_ALIASES: dict[str, str] = {
+    "EU": "EU-31",  # "Europe (31 areas)"
+}
+
+
+def _resolve_store_location_alias(location_code: str | None) -> tuple[str | None, str | None]:
+    """Return (alias, provider_region) when `location_code` is a store alias, else (None, None)."""
+    alias = (location_code or "").strip().upper()
+    region = STORE_LOCATION_ALIASES.get(alias)
+    return (alias, region) if region else (None, None)
+
+
+def _relabel_package_locations(payload: dict[str, Any], alias: str) -> None:
+    """Point every package's `location` at the alias. Mutates in place — only
+    call on the per-request copy from _augment_package_list_response, never on
+    the cached provider response."""
+    obj = payload.get("obj")
+    if not isinstance(obj, dict):
+        return
+    for it in obj.get("packageList") or []:
+        if isinstance(it, dict):
+            it["location"] = alias
+
+
 def _augment_profile_usage_units(provider_payload: dict[str, Any]) -> dict[str, Any]:
     payload = dict(provider_payload)
     obj = payload.get("obj")
@@ -3070,6 +3108,10 @@ def register_esim_access_routes(
         provider: ESimAccessAPI = Depends(get_provider),
         db: Session = Depends(get_db),
     ) -> dict[str, Any]:
+        # Popular-tab alias (see STORE_LOCATION_ALIASES): query the real region.
+        alias, alias_region = _resolve_store_location_alias(payload.location_code)
+        if alias_region:
+            payload = payload.model_copy(update={"location_code": alias_region})
         provider_response = await provider.get_packages(payload)
         raw_payload = provider_response.model_dump(by_alias=True, exclude_none=True)
         # Filter 1-day unlimited from the public catalog only. Top-up queries
@@ -3086,6 +3128,10 @@ def register_esim_access_routes(
             await asyncio.to_thread(_apply_sale_prices, db, augmented)
         except Exception as exc:  # pragma: no cover - defensive
             LOGGER.warning("packages.quote_failed detail=%s", exc)
+        # Relabel AFTER pricing, so the alias is quoted from the provider's real
+        # coverage exactly like the region itself.
+        if alias:
+            _relabel_package_locations(augmented, alias)
         return augmented
 
     @app.post("/api/v1/esim-access/orders")
