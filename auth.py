@@ -809,6 +809,84 @@ def register_auth_routes(
         _touch_last_login_if_due(db, row)
         return _issue_subject_session(row, subject_type=subject_type)
 
+    @app.post("/api/v1/auth/user/continue")
+    @app.post("/auth/user/continue")
+    def user_continue(
+        payload: OtpLoginPayload,
+        request: Request,
+        db: Session = Depends(get_db),
+    ) -> dict[str, Any]:
+        """One door for sign-in AND sign-up: a verified WhatsApp OTP either logs
+        the account in or creates it.
+
+        Sign-up already asked for a phone and nothing else, so `signup` and
+        `otp-login` took an IDENTICAL payload and differed only in which one
+        errored — 404 "no account" vs 409 "already exists". Making the customer
+        guess which of the two they needed is what produced the dead ends in the
+        access logs, so this endpoint just answers the question itself.
+
+        `isNewAccount` in the response tells the app whether to welcome the user
+        or welcome them back. Both older endpoints stay exactly as they are:
+        native builds already in the wild still call them.
+        """
+        _guard_login_rate(request, phone=payload.phone)
+        normalized_phone = _normalize_and_validate_signup_phone(payload.phone)
+        _log_phone_lookup("auth.user.continue", payload.phone, normalized_phone)
+        if not validate_verification_token(payload.verification_token, normalized_phone):
+            raise _api_error(
+                status.HTTP_400_BAD_REQUEST,
+                "AUTH_OTP_INVALID",
+                "Phone verification failed. Please request a new code.",
+            )
+
+        def _login_or_create() -> tuple[dict[str, Any], bool]:
+            row, subject_type = _lookup_subject_by_phone(db, normalized_phone)
+            if row is not None:
+                # An existing-but-inactive account must NEVER fall through to
+                # account creation: a blocked or deleted user could otherwise
+                # clear their own block just by asking for a new code.
+                if not _is_row_active(row):
+                    raise _api_error(
+                        status.HTTP_403_FORBIDDEN,
+                        "AUTH_ACCOUNT_INACTIVE",
+                        "This account is not active. Please contact support.",
+                    )
+                _touch_last_login_if_due(db, row)
+                return _issue_subject_session(row, subject_type=subject_type), False
+
+            # No account: create one. Same shape user_signup creates — empty name
+            # (screens fall back to the phone number until Profile sets one) and
+            # no password (this flow is the way in; forgot-password sets one).
+            user_row = AppUser(
+                phone=normalized_phone,
+                name="",
+                status="active",
+                last_login_at=utcnow(),
+            )
+            db.add(user_row)
+            try:
+                db.commit()
+            except IntegrityError:
+                # Two devices raced the same new number through at once. The
+                # loser re-reads the winner's row and signs in rather than
+                # failing — the OTP proved this phone either way.
+                db.rollback()
+                existing, existing_type = _lookup_subject_by_phone(db, normalized_phone)
+                if existing is None:
+                    raise
+                if not _is_row_active(existing):
+                    raise _api_error(
+                        status.HTTP_403_FORBIDDEN,
+                        "AUTH_ACCOUNT_INACTIVE",
+                        "This account is not active. Please contact support.",
+                    )
+                return _issue_subject_session(existing, subject_type=existing_type), False
+            db.refresh(user_row)
+            return _issue_user_session(user_row), True
+
+        session, is_new = _login_or_create()
+        return {**session, "isNewAccount": is_new}
+
     @app.post("/api/v1/auth/user/reset-password")
     @app.post("/auth/user/reset-password")
     def user_reset_password(
