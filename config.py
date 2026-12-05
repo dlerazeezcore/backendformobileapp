@@ -71,11 +71,11 @@ def read_int_env(name: str, default: int, *, minimum: int = 0) -> int:
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
-    # Serve the interactive API docs (/docs, /redoc, /openapi.json). Default True
-    # so local development is unchanged; set API_DOCS_ENABLED=false in production
-    # because the docs enumerate the full admin/payment surface to anonymous
-    # visitors (audit finding #14).
-    api_docs_enabled: bool = Field(default=True, alias="API_DOCS_ENABLED")
+    # Serve the interactive API docs (/docs, /redoc, /openapi.json). Default OFF:
+    # the docs enumerate the full admin/payment surface to anonymous visitors
+    # (audit finding #14), and production was still serving them because nobody
+    # had set the flag. Set API_DOCS_ENABLED=true locally to read them.
+    api_docs_enabled: bool = Field(default=False, alias="API_DOCS_ENABLED")
     esim_access_access_code: str = Field(alias="ESIM_ACCESS_ACCESS_CODE")
     esim_access_secret_key: str = Field(alias="ESIM_ACCESS_SECRET_KEY")
     esim_access_webhook_secret: str | None = Field(default=None, alias="ESIM_ACCESS_WEBHOOK_SECRET")
