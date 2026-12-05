@@ -84,7 +84,8 @@ Additional protections:
 - `POST /api/v1/internal/cron/finalize-unprovisioned-orders` (`admin.py`), gated by
   the shared `CRON_TOKEN` like the existing usage-refresh cron, driven by
   `.github/workflows/finalize-unprovisioned-orders.yml` (every 15 minutes then;
-  every 5 since 2026-08-26).
+  every 5 since 2026-08-26; hourly since 2026-12-05 as a backup to the in-process
+  worker, which runs every 5 minutes and is the primary path).
 - `POST /api/v1/esim-access/orders/finalize-unprovisioned` for manual ops
   (admin, `can_manage_orders`).
 
