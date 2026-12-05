@@ -275,7 +275,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     # Audit finding #14: /docs, /redoc and /openapi.json enumerate the full
     # admin/payment surface, so production must be able to switch them off via
-    # API_DOCS_ENABLED=false (default True keeps local dev unchanged). Resolved
+    # API_DOCS_ENABLED (default off; set it to true locally). Resolved
     # defensively: create_app() must stay importable without the full env
     # (Settings validation still happens at lifespan startup), so a failed
     # Settings() load falls back to reading the process-env flag directly.
@@ -285,7 +285,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             docs_enabled = get_settings().api_docs_enabled
         except Exception:
-            docs_enabled = _read_bool_env("API_DOCS_ENABLED", default=True)
+            docs_enabled = _read_bool_env("API_DOCS_ENABLED", default=False)
 
     app = FastAPI(
         title="backendformobileapp",
