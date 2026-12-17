@@ -191,6 +191,21 @@ class PlaceholderReconciliationTest(_DbTestCase):
             self.assertEqual(rows[0].iccid, "ICCID-DUP-1")
 
 
+class WingsOrdersSkippedTest(_DbTestCase):
+    def test_sync_never_imports_a_wings_order(self) -> None:
+        with self.Session() as session:
+            store = SupabaseStore(session)
+            synced = store.sync_profiles(
+                {"obj": {"esimList": [
+                    {"orderNo": "B-WINGS-1", "transactionId": "WINGS-abc123", "iccid": "ICCID-W-1", "esimTranNo": "TRAN-W-1", "esimStatus": "GOT_RESOURCE"},
+                    {"orderNo": "B-TULIP-1", "transactionId": "tulip-txn-1", "iccid": "ICCID-T-1", "esimTranNo": "TRAN-T-1", "esimStatus": "GOT_RESOURCE"},
+                ]}}
+            )
+            self.assertEqual([p.iccid for p in synced], ["ICCID-T-1"])
+            self.assertIsNone(session.scalar(select(OrderItem).where(OrderItem.provider_order_no == "B-WINGS-1")))
+            self.assertIsNone(session.scalar(select(ESimProfile).where(ESimProfile.iccid == "ICCID-W-1")))
+            self.assertIsNotNone(session.scalar(select(OrderItem).where(OrderItem.provider_order_no == "B-TULIP-1")))
+
 class TravelersStoreTest(_DbTestCase):
     def test_traveler_crud_round_trip(self) -> None:
         user_id = str(uuid.uuid4())

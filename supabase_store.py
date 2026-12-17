@@ -439,6 +439,10 @@ def build_database_connect_args(database_url: str, *, for_migrations: bool = Fal
     return connect_args
 
 
+# Orders Wings places on the shared eSIM Access account (transactionId prefix); Tulip skips them.
+WINGS_TRANSACTION_PREFIX = "WINGS-"
+
+
 class Base(DeclarativeBase):
     pass
 
@@ -3096,6 +3100,11 @@ class SupabaseStore:
     ) -> list[ESimProfile]:
         result: list[ESimProfile] = []
         for item in ((provider_response.get("obj") or {}).get("esimList") or []):
+            # The eSIM Access account is shared with Wings (Laveen's agency platform), whose
+            # orders carry transactionIds starting "WINGS-". Those eSIMs belong to Wings: never
+            # import one here as a Tulip order or profile.
+            if str(item.get("transactionId") or "").upper().startswith(WINGS_TRANSACTION_PREFIX):
+                continue
             order_item = None
             if item.get("orderNo"):
                 order_item = self.session.scalar(select(OrderItem).where(OrderItem.provider_order_no == item["orderNo"]))
