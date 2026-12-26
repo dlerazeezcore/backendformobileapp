@@ -23,7 +23,11 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from auth import create_access_token
 from config import get_settings
-from esim_access_api import register_esim_access_routes
+from esim_access_api import (
+    ESimAccessResponse,
+    PackageListResult,
+    register_esim_access_routes,
+)
 from fib_payment_api import PaymentAmount, PaymentStatusResponse
 from supabase_store import (
     AppUser,
@@ -249,6 +253,40 @@ class ManagedOrderPaymentVerificationTest(unittest.TestCase):
             assert attempt is not None
             self.assertEqual(attempt.status, "paid")
             self.assertEqual(attempt.customer_order_id, order_id)
+
+    def _assert_paid_order_refused(self, package_info_list: list[dict], *, txn: str) -> None:
+        expected = self._expected_total("PKG-FIB-1", 100000)
+        self._seed_fib_attempt(provider_payment_id=txn, amount_minor=expected, user_id=self.user_id)
+        self.app.state.fib_payment_api = _FakeFibProvider(status="PAID", amount=expected)
+        body = self._order_payload(transaction_id=f"APP-{txn}", provider_payment_id=txn)
+        body["providerRequest"]["packageInfoList"] = package_info_list
+        resp = self.client.post(
+            "/api/v1/esim-access/orders/managed",
+            headers=self._auth_header(self.user_id, self.user_phone),
+            json=body,
+        )
+        self.assertEqual(resp.status_code, 400, resp.text)
+        self.assertEqual(self.esim_provider.order_calls, 0)
+
+    def test_one_payment_cannot_buy_several_esims(self) -> None:
+        plan = {"packageCode": "PKG-FIB-1", "count": 1, "price": 100000}
+        self._assert_paid_order_refused([{**plan, "count": 5}], txn="PAY-COUNT")
+        self._assert_paid_order_refused([plan, {**plan, "packageCode": "PKG-BIG"}], txn="PAY-LIST")
+        self._assert_paid_order_refused([], txn="PAY-EMPTY")
+
+    def test_day_pass_cannot_be_extended_past_its_price(self) -> None:
+        async def get_packages(request):
+            row = {"packageCode": "PKG-FIB-1", "slug": "US_1_Daily", "price": 100000, "duration": 1}
+            # Like the provider: a query only matches on the field it was given.
+            hit = request.package_code == row["packageCode"] or request.slug == row["slug"]
+            return ESimAccessResponse[PackageListResult].model_validate(
+                {"success": True, "obj": {"packageList": [row] if hit else []}}
+            )
+
+        self.esim_provider.get_packages = get_packages
+        plan = {"packageCode": "PKG-FIB-1", "count": 1, "price": 100000, "periodNum": 365}
+        self._assert_paid_order_refused([plan], txn="PAY-PERIOD")
+        self._assert_paid_order_refused([{**plan, "packageCode": "US_1_Daily"}], txn="PAY-SLUG")
 
     def test_unpaid_payment_blocks_provisioning(self) -> None:
         expected = self._expected_total("PKG-FIB-1", 100000)

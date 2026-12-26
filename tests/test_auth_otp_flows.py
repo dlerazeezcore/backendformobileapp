@@ -446,6 +446,16 @@ class SessionRevocationTest(unittest.TestCase):
             # Signing in again yields a session that survives.
             self.assertEqual(self._me(client, self._session(client)).status_code, 200)
 
+    def test_an_ended_session_cannot_delete_the_account(self) -> None:
+        with TestClient(create_app()) as client:
+            stolen = self._session(client)
+            headers = {"Authorization": f"Bearer {stolen}"}
+            self.assertEqual(client.post("/api/v1/auth/logout-all", headers=headers).status_code, 200)
+
+            deleted = client.delete("/api/v1/auth/me", headers=headers)
+            self.assertEqual(deleted.status_code, 401, deleted.text)
+            self.assertEqual(self._me(client, self._session(client)).status_code, 200)
+
     def test_forgot_password_reset_evicts_other_devices_but_not_the_caller(self) -> None:
         with TestClient(create_app()) as client:
             stale = self._session(client)

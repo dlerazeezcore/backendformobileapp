@@ -213,14 +213,6 @@ def parse_provider_int(value: Any) -> int | None:
     return None
 
 
-def _pick_first_provider_int(payload: dict[str, Any], keys: tuple[str, ...]) -> int | None:
-    for key in keys:
-        parsed = parse_provider_int(payload.get(key))
-        if parsed is not None:
-            return parsed
-    return None
-
-
 # eSIM Access reports these fields in bytes; suffix-tagged fields name their unit.
 _BYTES_PROVIDER_KEYS = {"totalVolume", "orderUsage", "totalData", "dataUsage"}
 
@@ -1653,21 +1645,6 @@ class SupabaseStore:
         self.session.flush()
         return event
 
-    def mark_payment_provider_event_processed(
-        self,
-        event: PaymentProviderEvent,
-        *,
-        processed: bool,
-        processing_error: str | None = None,
-        payment_attempt_id: str | None = None,
-    ) -> PaymentProviderEvent:
-        event.processed = processed
-        event.processing_error = processing_error
-        if payment_attempt_id is not None:
-            event.payment_attempt_id = payment_attempt_id
-        self.session.flush()
-        return event
-
     def upsert_push_device(
         self,
         *,
@@ -1859,27 +1836,6 @@ class SupabaseStore:
     ) -> list[str]:
         effective_limit = max(1, min(limit, 20000))
         query = select(PushDevice).where(PushDevice.admin_user_id.is_not(None))
-        if active_only:
-            query = query.where(PushDevice.active.is_(True))
-        rows = self.session.scalars(query.limit(effective_limit)).all()
-        unique_tokens: list[str] = []
-        seen: set[str] = set()
-        for row in rows:
-            token = row.token
-            if token in seen:
-                continue
-            seen.add(token)
-            unique_tokens.append(token)
-        return unique_tokens
-
-    def list_non_admin_push_tokens(
-        self,
-        *,
-        active_only: bool = True,
-        limit: int = 10000,
-    ) -> list[str]:
-        effective_limit = max(1, min(limit, 20000))
-        query = select(PushDevice).where(PushDevice.admin_user_id.is_(None))
         if active_only:
             query = query.where(PushDevice.active.is_(True))
         rows = self.session.scalars(query.limit(effective_limit)).all()
@@ -2423,24 +2379,6 @@ class SupabaseStore:
             .order_by(ExchangeRate.effective_at.desc(), ExchangeRate.id.desc())
             .limit(1)
         )
-
-    def _rule_specificity(
-        self,
-        *,
-        rule_scope: str,
-        package_code: str | None,
-        country_code: str | None,
-        provider_code: str | None,
-    ) -> int:
-        if rule_scope == "package" and package_code:
-            return 4
-        if rule_scope == "country" and country_code:
-            return 3
-        if rule_scope == "provider" and provider_code:
-            return 2
-        if rule_scope == "global":
-            return 1
-        return 0
 
     def get_best_pricing_rule(
         self,

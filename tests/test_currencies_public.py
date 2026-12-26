@@ -10,7 +10,7 @@ from sqlalchemy.orm import sessionmaker
 
 from app import create_app
 from config import get_settings
-from supabase_store import Base, ExchangeRate, PricingRule, normalize_database_url, utcnow
+from supabase_store import Base, ExchangeRate, PricingRule, normalize_database_url
 
 
 class PublicCurrenciesTest(unittest.TestCase):

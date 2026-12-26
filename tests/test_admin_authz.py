@@ -6,7 +6,7 @@ import unittest
 
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, select
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy.orm import Session, sessionmaker
 
 from auth import create_access_token, hash_password
 from config import get_settings
@@ -778,6 +778,30 @@ class AdminSetUserPasswordTest(_AdminAuthzFixture):
                 self.PATH, json={"password": "BrandNewPass123"}, headers=self._admin_headers()
             )
             self.assertEqual(response.status_code, 200, response.text)
+
+    def test_status_change_keeps_the_timestamps_in_step(self) -> None:
+        def row() -> tuple[str, bool, bool]:
+            engine = create_engine(os.environ["DATABASE_URL"])
+            with Session(engine) as session:
+                user = session.get(AppUser, self.USER_ID)
+                result = (user.status, user.deleted_at is not None, user.blocked_at is not None)
+            engine.dispose()
+            return result
+
+        with TestClient(create_app()) as client:
+            for patch, expected in (
+                ({"status": "deleted"}, ("deleted", True, False)),
+                # Blocking and unblocking a deleted account must not revive it.
+                ({"blocked": True}, ("deleted", True, True)),
+                ({"blocked": False}, ("deleted", True, False)),
+                ({"status": "blocked"}, ("blocked", False, True)),
+                ({"status": "active"}, ("active", False, False)),
+            ):
+                response = client.patch(
+                    f"/api/v1/admin/users/{self.USER_ID}", json=patch, headers=self._admin_headers()
+                )
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(row(), expected, patch)
 
     # -- authorization ----------------------------------------------------
     def test_requires_a_token(self) -> None:

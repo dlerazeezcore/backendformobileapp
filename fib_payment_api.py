@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import uuid
 from datetime import timedelta
@@ -9,11 +8,10 @@ from time import time
 from typing import Any, Callable
 
 import httpx
-from fastapi import Depends, FastAPI, Request, status
+from fastapi import Depends, FastAPI
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from auth import get_token_claims, require_active_subject
@@ -458,17 +456,6 @@ def _extract_provider_event_id(payload: dict[str, Any]) -> str | None:
     return None
 
 
-def _extract_explicit_event_id(payload: dict[str, Any]) -> str | None:
-    # Only dedicated event-id fields count as a globally-unique webhook id. Unlike
-    # _extract_provider_event_id this does NOT fall back to "id" (FIB's status callback carries the
-    # paymentId in "id"), so distinct status changes for the same payment are not collapsed.
-    for key in ("eventId", "event_id", "notificationId", "webhookId"):
-        value = payload.get(key)
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-    return None
-
-
 def _extract_paid_at(payload: dict[str, Any]) -> str | None:
     raw_status = payload.get("status")
     if isinstance(raw_status, dict):
@@ -838,8 +825,10 @@ async def reconcile_unrecorded_fib_checkouts(
                 PaymentProviderEvent.created_at <= newest,
             )
             .order_by(PaymentProviderEvent.created_at.asc())
-            .limit(max(1, limit))
         ).all()
+        # `limit` counts UNRESOLVED checkouts (the date window bounds the query).
+        # Limiting the raw query let a busy month of finished checkouts fill
+        # every slot and hide newer unrecorded charges.
         pending: list[tuple[int, str]] = []
         store = SupabaseStore(db)
         for row in rows:
@@ -855,6 +844,8 @@ async def reconcile_unrecorded_fib_checkouts(
             ) is not None:
                 continue
             pending.append((row.id, payment_id))
+            if len(pending) >= max(1, limit):
+                break
         db.close()
         return pending
 
@@ -1141,6 +1132,12 @@ async def _create_checkout_attempt(
 
     existing_success = await asyncio.to_thread(_read_existing_attempt)
     if existing_success is not None:
+        if not _actor_matches_payment_context(
+            owner_user_id=owner_user_id,
+            owner_admin_user_id=owner_admin_user_id,
+            row=existing_success,
+        ):
+            raise ValueError("Transaction ID already exists for another account.")
         return existing_success
 
     def _read_existing_context() -> dict[str, Any] | None:

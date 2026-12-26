@@ -50,6 +50,7 @@ class _RecordingTopUpProvider:
 
     async def top_up(self, request):
         self.topup_calls += 1
+        self.last_request = request.model_dump(by_alias=True, exclude_none=True)
         txn = request.transaction_id
         return type(
             "ProviderResponse",
@@ -322,6 +323,39 @@ class ManagedTopUpPaymentVerificationTest(unittest.TestCase):
         )
         self.assertEqual(resp2.status_code, 409, resp2.text)
         self.assertEqual(self.esim_provider.topup_calls, 1)
+
+    def test_applied_topup_succeeds_even_if_the_refresh_fails(self) -> None:
+        """The recording provider has no query_profiles, so the refresh raises."""
+        expected = self._expected_total()
+        self._seed_fib_attempt(provider_payment_id="PAY-TU-SYNC", amount_minor=expected, user_id=self.user_id)
+        self.app.state.fib_payment_api = _FakeFibProvider(status="PAID", amount=expected)
+        body = self._topup_payload(transaction_id="TOPUP-SYNC-1", provider_payment_id="PAY-TU-SYNC")
+        body["syncAfterTopup"] = True
+
+        resp = self.client.post(
+            "/api/v1/esim-access/topups/managed",
+            headers=self._auth_header(self.user_id, self.user_phone),
+            json=body,
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(self.esim_provider.topup_calls, 1)
+        meta = self._attempt("PAY-TU-SYNC").metadata_payload or {}
+        self.assertEqual(meta["topupApplied"]["transactionId"], "TOPUP-SYNC-1")
+
+    def test_unpriced_provider_fields_are_not_forwarded(self) -> None:
+        expected = self._expected_total()
+        self._seed_fib_attempt(provider_payment_id="PAY-TU-X", amount_minor=expected, user_id=self.user_id)
+        self.app.state.fib_payment_api = _FakeFibProvider(status="PAID", amount=expected)
+        body = self._topup_payload(transaction_id="TOPUP-X-1", provider_payment_id="PAY-TU-X")
+        body["providerRequest"]["periodNum"] = 365
+
+        resp = self.client.post(
+            "/api/v1/esim-access/topups/managed",
+            headers=self._auth_header(self.user_id, self.user_phone),
+            json=body,
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertNotIn("periodNum", self.esim_provider.last_request)
 
     def test_underpaid_fib_payment_rejected(self) -> None:
         expected = self._expected_total()

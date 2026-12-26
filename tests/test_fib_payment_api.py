@@ -22,7 +22,7 @@ from fib_payment_api import (
     PaymentStatusResponse,
     register_fib_payment_routes,
 )
-from supabase_store import AdminUser, AppUser, Base, PaymentAttempt, PaymentProviderEvent
+from supabase_store import AdminUser, AppUser, Base, PaymentAttempt, PaymentProviderEvent, SupabaseStore
 
 
 class FIBPaymentAPITest(unittest.IsolatedAsyncioTestCase):
@@ -233,6 +233,26 @@ class FIBPaymentRoutesTest(unittest.TestCase):
             events = session.scalars(select(PaymentProviderEvent)).all()
             # 2 markers are stored: checkout_tx and checkout_payment
             self.assertEqual(len(events), 2)
+
+    def test_checkout_never_returns_another_accounts_paid_attempt(self) -> None:
+        with self.session_factory() as session:
+            SupabaseStore(session).create_payment_attempt(
+                transaction_id="tx-someone-else",
+                payment_method="fib",
+                provider="fib",
+                status="paid",
+                amount_minor=5000,
+                currency_code="IQD",
+                admin_user_id=self.known_admin_id,
+                service_type="esim",
+            )
+            session.commit()
+        response = self.client.post(
+            "/api/v1/payments/fib/checkout",
+            json={"amount": 5000, "metadata": {"transactionId": "tx-someone-else"}},
+            headers=self.user_headers,
+        )
+        self.assertEqual(response.status_code, 422, response.text)
 
     def test_checkout_with_non_uuid_user_ref_uses_authenticated_user(self) -> None:
         payload = {

@@ -419,9 +419,6 @@ def register_admin_routes(app: FastAPI, get_db: Callable[..., Any]) -> None:
         most reliable lookup), then sync_profiles to apply. Returns summary.
         Designed to be called hourly by the GitHub Action cron scheduler.
         """
-        from supabase_store import ESimProfile
-        from esim_access_api import ProfileQueryRequest
-        from sqlalchemy import select as _select, func
 
         # Auth: shared CRON_TOKEN passed as X-Cron-Token header (or as
         # `Authorization: Bearer <CRON_TOKEN>`). Set CRON_TOKEN in Koyeb env.
@@ -674,8 +671,8 @@ def register_admin_routes(app: FastAPI, get_db: Callable[..., Any]) -> None:
           - orphans: profiles with no order_item, recent orders with no profile
           - lifecycle event counts
         """
-        from supabase_store import ESimProfile, OrderItem, CustomerOrder, ESimLifecycleEvent
-        from sqlalchemy import select as _select, func, and_, or_
+        from supabase_store import ESimProfile, OrderItem, ESimLifecycleEvent
+        from sqlalchemy import select as _select, func, or_
         from datetime import timedelta
 
         now = utcnow()

@@ -1646,8 +1646,65 @@ class LiveOrderClaimError(Exception):
 STALE_ORDER_CLAIM_SECONDS = 15 * 60
 
 
+def _require_single_plan_order(payload: ManagedOrderPayload) -> OrderPackageInfo:
+    """The one plan a FIB payment buys.
+
+    The FIB total is quoted for exactly one unit of one package, so anything
+    more would be provisioned at our cost for the price of one.
+    """
+    items = payload.provider_request.package_info_list
+    if len(items) != 1 or items[0].count != 1:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="An order must contain exactly one eSIM plan.",
+        )
+    return items[0]
+
+
+async def _reject_extended_plan_period(esim_provider: Any, package_info: OrderPackageInfo) -> None:
+    """Refuse a day-pass order for more days than its catalog price covers.
+
+    The provider bills a day pass per ``periodNum`` day while the price check
+    only sees the one-day price. The apps always send the catalog's own
+    duration, so a longer period is never a legitimate order.
+
+    A catalog miss or outage only logs: the customer has already paid by the
+    time this runs, and the provider itself rejects unknown packages and wrong
+    prices when the order is placed.
+    """
+    requested = package_info.period_num
+    if requested is None or requested <= 1:
+        return
+    code = package_info.package_code
+    try:
+        # The provider accepts either a packageCode or its slug in an order.
+        for query in (PackageQueryRequest(package_code=code), PackageQueryRequest(slug=code)):
+            catalog = await esim_provider.get_packages(query)
+            package_list = (
+                catalog.model_dump(by_alias=True, exclude_none=True).get("obj") or {}
+            ).get("packageList") or []
+            match = next(
+                (it for it in package_list if code in (it.get("packageCode"), it.get("slug"))), None
+            )
+            if match is not None:
+                break
+        duration = (match or {}).get("duration")
+    except Exception:
+        LOGGER.warning("order.period_check_unavailable package=%s", code, exc_info=True)
+        return
+    if duration is None:
+        LOGGER.warning("order.period_check_no_match package=%s", code)
+        return
+    if requested > duration:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="The requested plan period does not match the plan.",
+        )
+
+
 async def _verify_fib_payment_for_managed_order(
     *,
+    esim_provider: Any,
     fib_provider: Any,
     db: Session,
     payload: ManagedOrderPayload,
@@ -1680,6 +1737,7 @@ async def _verify_fib_payment_for_managed_order(
         _normalize_payment_status,
     )
 
+    package_info = _require_single_plan_order(payload)
     provider_payment_id = (
         payload.payment_provider_payment_id or payload.payment_transaction_id or ""
     ).strip()
@@ -1714,7 +1772,6 @@ async def _verify_fib_payment_for_managed_order(
         _ensure_attempt_free_for_order(db, attempt, payload.provider_request.transaction_id)
         # Recompute the authoritative IQD total from the provider-request cost
         # (the same value order_profiles charges), never from client price fields.
-        package_info = payload.provider_request.package_info_list[0]
         provider_minor = package_info.price
         if not provider_minor or provider_minor <= 0:
             raise HTTPException(
@@ -1746,6 +1803,7 @@ async def _verify_fib_payment_for_managed_order(
     attempt_id, resolved_provider_payment_id, expected_total_minor = await asyncio.to_thread(
         _load_attempt_and_quote
     )
+    await _reject_extended_plan_period(esim_provider, package_info)
 
     try:
         provider_status = await fib_provider.get_payment_status(resolved_provider_payment_id)
@@ -2043,6 +2101,7 @@ async def finalize_paid_fib_order(
     # LiveOrderClaimError.
     try:
         verified_attempt_id, verified_fib_status = await _verify_fib_payment_for_managed_order(
+            esim_provider=esim_provider,
             fib_provider=fib_provider,
             db=db,
             payload=payload,
@@ -2337,23 +2396,9 @@ async def finalize_paid_fib_topup(
             request_id=None,
         )
 
-    def _mark_applied() -> None:
-        """Record completion alongside the claim. The claim alone already blocks
-        a second run; this is the human-readable 'recovered' marker for ops."""
-        store = SupabaseStore(db)
-        attempt = store.get_payment_attempt_by_id(verified_attempt_id, for_update=True)
-        if attempt is None:
-            return
-        meta = dict(attempt.metadata_payload or {})
-        meta["topupApplied"] = {
-            "transactionId": topup_transaction_id,
-            "appliedAt": utcnow().isoformat(),
-            "source": "finalizer",
-        }
-        attempt.metadata_payload = meta
-        db.commit()
-
-    await asyncio.to_thread(_mark_applied)
+    await asyncio.to_thread(
+        _mark_topup_applied, db, verified_attempt_id, topup_transaction_id, "finalizer"
+    )
     LOGGER.info(
         "topup.finalized_unapplied attempt=%s transaction=%s package=%s",
         verified_attempt_id,
@@ -2361,6 +2406,31 @@ async def finalize_paid_fib_topup(
         package_code,
     )
     return topup_transaction_id
+
+
+def _log_if_topup_stuck(attempt_id: str, meta: dict[str, Any]) -> None:
+    """Surface a top-up that was claimed but never confirmed as applied.
+
+    The process died between claiming the payment and recording the outcome, so
+    we cannot tell whether the provider applied it. Retrying could top up twice;
+    it needs a person. Claims from before ``tracked`` existed never recorded an
+    outcome and are not reported.
+    """
+    claim = meta.get("topupClaim") or {}
+    if meta.get("topupApplied") or not claim.get("tracked"):
+        return
+    claimed_at = parse_provider_datetime(claim.get("claimedAt"))
+    if claimed_at is None:
+        return
+    if claimed_at.tzinfo is None:
+        claimed_at = claimed_at.replace(tzinfo=APP_TIMEZONE)
+    if utcnow() - claimed_at >= timedelta(seconds=STALE_ORDER_CLAIM_SECONDS):
+        LOGGER.error(
+            "topup.claimed_but_unconfirmed attempt=%s transaction=%s — check with the provider "
+            "whether it was applied; manual review",
+            attempt_id,
+            claim.get("transactionId"),
+        )
 
 
 async def sweep_unprovisioned_fib_orders(
@@ -2414,8 +2484,11 @@ async def sweep_unprovisioned_fib_orders(
                 LOGGER.warning("purchase.checkout_reconcile_rollback_failed")
 
     def _candidates() -> list[str]:
-        rows = db.scalars(
-            select(PaymentAttempt.id)
+        # `limit` counts RECOVERABLE payments. An applied top-up never gets an
+        # order id, so limiting the raw query would let finished top-ups fill
+        # every slot and hide newer undelivered purchases for good.
+        rows = db.execute(
+            select(PaymentAttempt.id, PaymentAttempt.metadata_payload)
             .where(
                 PaymentAttempt.payment_method == "fib",
                 PaymentAttempt.status == "paid",
@@ -2423,9 +2496,18 @@ async def sweep_unprovisioned_fib_orders(
                 PaymentAttempt.order_item_id.is_(None),
             )
             .order_by(PaymentAttempt.paid_at.asc())
-            .limit(max(1, limit))
         ).all()
-        ids = [str(row) for row in rows]
+        ids: list[str] = []
+        for attempt_id, metadata in rows:
+            meta = metadata or {}
+            if meta.get("topupClaim"):
+                _log_if_topup_stuck(str(attempt_id), meta)
+                continue
+            if not (meta.get(ORDER_INTENT_METADATA_KEY) or meta.get(TOPUP_INTENT_METADATA_KEY)):
+                continue
+            ids.append(str(attempt_id))
+            if len(ids) >= max(1, limit):
+                break
         db.close()
         return ids
 
@@ -2506,6 +2588,30 @@ def _ensure_attempt_free_for_topup(attempt: Any, topup_transaction_id: str) -> N
             status_code=status.HTTP_409_CONFLICT,
             detail="This payment has already been used for another top-up.",
         )
+
+
+def _mark_topup_applied(
+    db: Session, attempt_id: str, topup_transaction_id: str, source: str
+) -> None:
+    """Record completion alongside the claim. The claim alone already blocks a
+    second run; this tells ops (and _log_if_topup_stuck) that it went through.
+    Best-effort: the top-up is already applied, so a failed write must not turn
+    it into an error."""
+    try:
+        attempt = SupabaseStore(db).get_payment_attempt_by_id(attempt_id, for_update=True)
+        if attempt is None:
+            return
+        meta = dict(attempt.metadata_payload or {})
+        meta["topupApplied"] = {
+            "transactionId": topup_transaction_id,
+            "appliedAt": utcnow().isoformat(),
+            "source": source,
+        }
+        attempt.metadata_payload = meta
+        db.commit()
+    except Exception:
+        LOGGER.warning("topup.mark_applied_failed attempt=%s", attempt_id, exc_info=True)
+        db.rollback()
 
 
 def _release_topup_claim(db: Session, attempt_id: str, topup_transaction_id: str) -> None:
@@ -2646,6 +2752,8 @@ async def _verify_fib_payment_for_managed_topup(
         meta["topupClaim"] = {
             "transactionId": topup_transaction_id,
             "claimedAt": utcnow().isoformat(),
+            # Marks claims whose outcome is recorded as topupApplied.
+            "tracked": True,
         }
         attempt.metadata_payload = meta
         db.commit()
@@ -3295,6 +3403,7 @@ def register_esim_access_routes(
                     detail="FIB payments are not configured on this deployment.",
                 )
             verified_attempt_id, verified_fib_status = await _verify_fib_payment_for_managed_order(
+                esim_provider=provider,
                 fib_provider=fib_provider,
                 db=db,
                 payload=payload,
@@ -3829,6 +3938,15 @@ def register_esim_access_routes(
                         detail="Loyalty top-up is not available for this account.",
                     )
             else:
+                # Send the provider only the fields we price. The request model
+                # keeps unknown keys, so an extra "periodNum" would extend a day
+                # pass beyond what was paid.
+                payload.provider_request = TopUpRequest(
+                    esim_tran_no=payload.provider_request.esim_tran_no,
+                    iccid=payload.provider_request.iccid,
+                    package_code=payload.provider_request.package_code,
+                    transaction_id=payload.provider_request.transaction_id,
+                )
                 fib_provider = getattr(request.app.state, "fib_payment_api", None)
                 if fib_provider is None:
                     raise HTTPException(
@@ -3931,37 +4049,49 @@ def register_esim_access_routes(
                     request_id=None,
                 )
             )
+        if verified_attempt_id is not None:
+            await asyncio.to_thread(
+                _mark_topup_applied, db, verified_attempt_id, topup_transaction_id, "client"
+            )
         profiles_synced = 0
         usage_records_synced = 0
         if payload.sync_after_topup:
-            store = SupabaseStore(db)
-            if payload.provider_request.iccid:
-                query_request = ProfileQueryRequest(iccid=payload.provider_request.iccid)
-                profile_response = await provider.query_profiles(query_request)
+            # The top-up is already applied and paid for. A failed refresh must
+            # not report it as failed, or the customer pays again.
+            try:
+                store = SupabaseStore(db)
+                if payload.provider_request.iccid:
+                    query_request = ProfileQueryRequest(iccid=payload.provider_request.iccid)
+                    profile_response = await provider.query_profiles(query_request)
 
-                def _sync_topup_profiles() -> int:
-                    profiles = store.sync_profiles(
-                        profile_response.model_dump(by_alias=True, exclude_none=True),
-                        platform_code=payload.platform_code,
-                        platform_name=payload.platform_name,
-                        actor_phone=payload.actor_phone,
-                    )
-                    return len(profiles)
-
-                profiles_synced = await asyncio.to_thread(_sync_topup_profiles)
-            if payload.provider_request.esim_tran_no:
-                usage_request = UsageCheckRequest(esim_tran_no_list=[payload.provider_request.esim_tran_no])
-                async with usage_sync_lock:
-                    usage_response = await provider.usage_check(usage_request)
-
-                    def _sync_topup_usage() -> int:
-                        usage_profiles = store.sync_usage_records(
-                            usage_response.model_dump(by_alias=True, exclude_none=True),
+                    def _sync_topup_profiles() -> int:
+                        profiles = store.sync_profiles(
+                            profile_response.model_dump(by_alias=True, exclude_none=True),
+                            platform_code=payload.platform_code,
+                            platform_name=payload.platform_name,
                             actor_phone=payload.actor_phone,
                         )
-                        return len(usage_profiles)
+                        return len(profiles)
 
-                    usage_records_synced = await asyncio.to_thread(_sync_topup_usage)
+                    profiles_synced = await asyncio.to_thread(_sync_topup_profiles)
+                if payload.provider_request.esim_tran_no:
+                    usage_request = UsageCheckRequest(esim_tran_no_list=[payload.provider_request.esim_tran_no])
+                    async with usage_sync_lock:
+                        usage_response = await provider.usage_check(usage_request)
+
+                        def _sync_topup_usage() -> int:
+                            usage_profiles = store.sync_usage_records(
+                                usage_response.model_dump(by_alias=True, exclude_none=True),
+                                actor_phone=payload.actor_phone,
+                            )
+                            return len(usage_profiles)
+
+                        usage_records_synced = await asyncio.to_thread(_sync_topup_usage)
+            except Exception:
+                LOGGER.warning(
+                    "topup.sync_after_failed transaction=%s", topup_transaction_id, exc_info=True
+                )
+                await asyncio.to_thread(db.rollback)
         return {
             "provider": provider_response.model_dump(by_alias=True, exclude_none=True),
             "database": {

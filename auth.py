@@ -309,6 +309,17 @@ def _stamp_app_version(db: Session, row: AppUser | AdminUser, reported_version: 
     set_committed_value(row, "app_version_updated_at", stamped_at)
 
 
+def _reject_revoked_session(claims: dict[str, Any], row: AppUser | AdminUser) -> None:
+    claimed_epoch = claims.get("epo")
+    claimed_epoch = claimed_epoch if isinstance(claimed_epoch, int) else 0
+    if claimed_epoch < int(row.token_epoch or 0):
+        raise _api_error(
+            status.HTTP_401_UNAUTHORIZED,
+            "AUTH_SESSION_REVOKED",
+            "This session was ended. Please sign in again.",
+        )
+
+
 def require_active_subject(
     db: Session,
     *,
@@ -341,14 +352,7 @@ def require_active_subject(
     # deploying this does NOT sign existing users out. A token only dies once
     # something deliberately bumps the account's epoch: sign-out-everywhere, a
     # password reset by an admin, or the user changing their own password.
-    claimed_epoch = claims.get("epo")
-    claimed_epoch = claimed_epoch if isinstance(claimed_epoch, int) else 0
-    if claimed_epoch < int(row.token_epoch or 0):
-        raise _api_error(
-            status.HTTP_401_UNAUTHORIZED,
-            "AUTH_SESSION_REVOKED",
-            "This session was ended. Please sign in again.",
-        )
+    _reject_revoked_session(claims, row)
     if app_version is not None:
         _stamp_app_version(db, row, app_version)
     return row
@@ -1162,6 +1166,7 @@ def register_auth_routes(
             user_row = db.scalar(select(AppUser).where(AppUser.id == subject_id))
             if user_row is None:
                 raise _api_error(status.HTTP_401_UNAUTHORIZED, "AUTH_SUBJECT_NOT_FOUND", "Auth subject not found")
+            _reject_revoked_session(claims, user_row)
             if user_row.blocked_at is not None:
                 raise _api_error(status.HTTP_403_FORBIDDEN, "AUTH_SUBJECT_INACTIVE", "Inactive account")
             if user_row.deleted_at is not None or user_row.status == "deleted":
@@ -1190,6 +1195,7 @@ def register_auth_routes(
             admin_row = db.scalar(select(AdminUser).where(AdminUser.id == subject_id))
             if admin_row is None:
                 raise _api_error(status.HTTP_401_UNAUTHORIZED, "AUTH_SUBJECT_NOT_FOUND", "Auth subject not found")
+            _reject_revoked_session(claims, admin_row)
             if admin_row.blocked_at is not None:
                 raise _api_error(status.HTTP_403_FORBIDDEN, "AUTH_SUBJECT_INACTIVE", "Inactive account")
             if admin_row.deleted_at is not None or admin_row.status == "deleted":

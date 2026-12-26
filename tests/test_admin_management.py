@@ -19,7 +19,7 @@ from auth import create_access_token  # noqa: E402
 from config import get_settings  # noqa: E402
 from esim_access_api import register_esim_access_routes  # noqa: E402
 from users import register_user_routes  # noqa: E402
-from supabase_store import AdminUser, AppUser, Base, utcnow  # noqa: E402
+from supabase_store import AdminUser, AppUser, Base  # noqa: E402
 
 
 class _DummyProvider:

@@ -464,6 +464,14 @@ class FibCheckoutReconcilerTest(unittest.TestCase):
 
     # -- resilience ------------------------------------------------------------
 
+    def test_finished_checkouts_do_not_use_up_the_limit(self) -> None:
+        self._seed_checkout(payment_id="pay-old", amount_minor=5000, created_minutes_ago=90)
+        self._reconcile(_ScriptedFibProvider({"pay-old": ("DECLINED", 5000)}))
+        self._seed_checkout(payment_id="pay-new", amount_minor=5000, created_minutes_ago=60)
+
+        result = self._reconcile(_ScriptedFibProvider({"pay-new": ("PAID", 5000)}), limit=1)
+        self.assertEqual(len(result["recovered"]), 1)
+
     def test_one_unreachable_payment_does_not_abort_the_pass(self) -> None:
         total = self._expected_total()
         self._seed_checkout(payment_id="pay-broken", amount_minor=total, created_minutes_ago=90)

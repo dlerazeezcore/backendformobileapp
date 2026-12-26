@@ -15,7 +15,6 @@ import os
 import tempfile
 import unittest
 import uuid
-from datetime import timedelta
 from typing import Generator
 
 from fastapi import FastAPI

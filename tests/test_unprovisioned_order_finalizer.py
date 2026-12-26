@@ -228,7 +228,7 @@ class UnprovisionedOrderFinalizerTest(unittest.TestCase):
 
         return asyncio.run(_run())
 
-    def _sweep(self, *, fib: _FakeFibProvider, grace_seconds: int = 0) -> dict:
+    def _sweep(self, *, fib: _FakeFibProvider, grace_seconds: int = 0, limit: int = 50) -> dict:
         async def _run():
             with self.session_factory() as session:
                 return await sweep_unprovisioned_fib_orders(
@@ -236,6 +236,7 @@ class UnprovisionedOrderFinalizerTest(unittest.TestCase):
                     fib_provider=fib,
                     db=session,
                     grace_seconds=grace_seconds,
+                    limit=limit,
                 )
 
         return asyncio.run(_run())
@@ -383,6 +384,7 @@ class UnprovisionedOrderFinalizerTest(unittest.TestCase):
         async def _run():
             with self.session_factory() as session:
                 return await _verify_fib_payment_for_managed_order(
+                    esim_provider=self.esim_provider,
                     fib_provider=_FakeFibProvider(status="PAID", amount=expected),
                     db=session,
                     payload=payload,
@@ -458,6 +460,32 @@ class UnprovisionedOrderFinalizerTest(unittest.TestCase):
         with self.assertRaises(Exception):
             self._finalize(attempt_id, fib=fib)
         self.assertEqual(self.esim_provider.order_calls, 0)
+
+    def test_finished_topups_do_not_use_up_the_sweep_limit(self) -> None:
+        expected = self._expected_total()
+        old = (utcnow() - timedelta(hours=1)).isoformat()
+        applied = {"transactionId": "T-1", "claimedAt": old, "tracked": True}
+        self._seed_attempt(
+            provider_payment_id="PAY-DONE-TOPUP",
+            amount_minor=expected,
+            metadata={"topupIntent": {}, "topupClaim": applied, "topupApplied": {"transactionId": "T-1"}},
+        )
+        self._seed_attempt(
+            provider_payment_id="PAY-STUCK-TOPUP",
+            amount_minor=expected,
+            metadata={"topupIntent": {}, "topupClaim": {**applied, "transactionId": "T-2"}},
+        )
+        good_id = self._seed_attempt(
+            provider_payment_id="PAY-BEHIND",
+            amount_minor=expected,
+            metadata={"orderIntent": self._order_intent(transaction_id="APP-BEHIND")},
+        )
+        with self.assertLogs("uvicorn.error", level="ERROR") as logs:
+            result = self._sweep(fib=_FakeFibProvider(status="PAID", amount=expected), limit=1)
+        self.assertEqual([e["paymentAttemptId"] for e in result["finalized"]], [good_id])
+        # Only the top-up with no recorded outcome is raised for a person.
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("T-2", logs.output[0])
 
     def test_sweep_recovers_eligible_and_reports_failures(self) -> None:
         expected = self._expected_total()

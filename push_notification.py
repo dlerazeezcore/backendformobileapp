@@ -16,7 +16,6 @@ from auth import decode_access_token, extract_bearer_token, get_token_claims, re
 from config import get_settings
 from rate_limit import enforce_rate_limit
 from push_localization import (
-    SUPPORTED_LANGS,
     APP_UPDATE_MESSAGES,
     SupportedLang,
     normalize_maps,
@@ -921,9 +920,7 @@ def register_push_notification_routes(
 
         resolution = await asyncio.to_thread(_resolve_audience_and_tokens)
         audience_tokens = resolution["audience_tokens"]
-        audience_user_ids = resolution["audience_user_ids"]
         recipient_scope = resolution["recipient_scope"]
-        store_tokens = resolution["store_tokens"]
         deduped_tokens = resolution["deduped_tokens"]
         merged_target_user_ids = resolution["merged_target_user_ids"]
         requested_user_ids_count = resolution["requested_user_ids_count"]

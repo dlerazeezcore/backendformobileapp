@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import logging
 from datetime import datetime
 from typing import Any, Callable
@@ -337,13 +336,18 @@ def register_user_routes(app: FastAPI, get_db: Callable[..., Any]) -> None:
         if payload.blocked is not None:
             if payload.blocked:
                 row.blocked_at = row.blocked_at or utcnow()
-                row.status = "blocked"
+                if row.status != "deleted":
+                    row.status = "blocked"
             else:
                 row.blocked_at = None
                 if row.status == "blocked":
                     row.status = "active"
         if payload.status is not None and payload.status.strip():
+            # Keep the timestamps in step with the status: sign-in and the push
+            # audience read the timestamps, the admin list reads the status.
             row.status = payload.status.strip().lower()
+            row.deleted_at = (row.deleted_at or utcnow()) if row.status == "deleted" else None
+            row.blocked_at = (row.blocked_at or utcnow()) if row.status == "blocked" else None
         row.updated_at = utcnow()
         db.commit()
         db.refresh(row)
