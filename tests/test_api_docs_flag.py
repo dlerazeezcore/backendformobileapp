@@ -1,7 +1,8 @@
 """Audit finding #14: API_DOCS_ENABLED must gate /docs, /redoc and /openapi.json.
 
-The interactive docs enumerate the full admin/payment surface, so production
-deployments set API_DOCS_ENABLED=false. Default stays True for local dev.
+The interactive docs enumerate the full admin/payment surface, so they are OFF
+by default (production must not depend on someone setting the flag) and
+API_DOCS_ENABLED=true turns them on for local development.
 """
 
 from __future__ import annotations
@@ -36,13 +37,21 @@ class ApiDocsFlagTest(unittest.TestCase):
             os.remove(self.db_path)
         get_settings.cache_clear()
 
-    def test_docs_routes_served_by_default(self) -> None:
+    def test_docs_routes_hidden_by_default(self) -> None:
+        with TestClient(create_app()) as client:
+            for route in DOC_ROUTES:
+                with self.subTest(route=route):
+                    self.assertEqual(client.get(route).status_code, 404)
+
+    def test_flag_enables_docs_routes(self) -> None:
+        os.environ["API_DOCS_ENABLED"] = "true"
+        get_settings.cache_clear()
         with TestClient(create_app()) as client:
             for route in DOC_ROUTES:
                 with self.subTest(route=route):
                     self.assertEqual(client.get(route).status_code, 200)
 
-    def test_flag_disables_docs_routes(self) -> None:
+    def test_flag_false_hides_docs_routes(self) -> None:
         os.environ["API_DOCS_ENABLED"] = "false"
         get_settings.cache_clear()
         with TestClient(create_app()) as client:

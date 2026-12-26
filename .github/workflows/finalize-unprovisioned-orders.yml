@@ -1,18 +1,20 @@
 name: Finalize undelivered purchases (cron)
 
 # Calls the backend's POST /api/v1/internal/cron/finalize-unprovisioned-orders
-# every 5 minutes. It finds FIB payments that FIB confirmed as PAID but that
-# were never delivered — an eSIM order that never reached /orders/managed, or a
+# once an hour. It finds FIB payments that FIB confirmed as PAID but that were
+# never delivered — an eSIM order that never reached /orders/managed, or a
 # top-up that never reached /topups/managed, because the app was killed /
 # backgrounded / timed out after paying — and delivers them server-side.
 #
-# This is the ONLY recovery path. FIB is never asked to call us back (it does not
-# sign its status callbacks, so one could never be trusted), so nothing else will
-# notice a charge whose app went away. The endpoint reconciles our own checkout
-# records against FIB before sweeping, so it needs no help from the app either.
+# This is the BACKUP recovery path. The primary one is the backend's own
+# in-process worker (PURCHASE_RECOVERY_ENABLED, on by default, every 5 minutes;
+# see _periodic_purchase_recovery_worker in esim_access_api.py). FIB is never
+# asked to call us back (it does not sign its status callbacks), so one of the
+# two must notice a charge whose app went away. This hourly run only matters if
+# the worker is switched off or the service was down.
 #
-# Why this matters: without it those customers are charged and receive nothing,
-# and we do not issue refunds.
+# Why this matters: without recovery those customers are charged and receive
+# nothing, and eSIMs are not refunded.
 #
 # Safety: the job re-verifies every payment against FIB and takes a single-use
 # claim before any provider spend, so running it repeatedly can never
@@ -28,13 +30,11 @@ name: Finalize undelivered purchases (cron)
 
 on:
   schedule:
-    # Every 5 minutes — GitHub's floor. Recovery should be quick: the customer is
-    # already charged and waiting for an eSIM, and with no webhook this job is
-    # the only thing that will ever deliver it. Note GitHub runs scheduled
-    # workflows on a best-effort basis and delays them under load, so treat this
-    # as "usually ~5 minutes, sometimes 15" rather than a guarantee — which is
-    # why the endpoint is safe to call as often as it fires.
-    - cron: "*/5 * * * *"
+    # Hourly backup to the in-process worker. Was every 5 minutes (~8,640 billed
+    # Actions minutes a month), which a private repo's Actions quota cannot carry;
+    # the worker already runs every 5 minutes. Off the hour to avoid GitHub's
+    # top-of-hour load.
+    - cron: "17 * * * *"
   # Manual trigger for smoke-testing without waiting for the next slot.
   workflow_dispatch:
 
